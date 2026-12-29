@@ -8,6 +8,7 @@ Tests cover:
 - PHY helper functions (can_transmit, tx_time, base_latency)
 - Channel contention: utilization, allocation, PDR degradation, latency
 """
+
 import pytest
 import numpy as np
 import sys
@@ -18,13 +19,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 # Check if simpy is available (phy_layer imports may depend on it indirectly)
 try:
     import simpy
+
     SIMPY_AVAILABLE = True
 except ImportError:
     SIMPY_AVAILABLE = False
 
 pytestmark = pytest.mark.skipif(
     not SIMPY_AVAILABLE,
-    reason="SimPy not installed. Install with: sudo apt install python3-simpy3"
+    reason="SimPy not installed. Install with: sudo apt install python3-simpy3",
 )
 
 from api_types import RATType
@@ -32,6 +34,8 @@ from config import RAT_PHY_CONFIG
 
 if SIMPY_AVAILABLE:
     from queuesim.phy_layer import (
+        ChannelAllocation,
+        SBSPSResourcePool,
         get_phy_config,
         can_transmit,
         get_queue_capacity_packets,
@@ -45,6 +49,10 @@ if SIMPY_AVAILABLE:
         allocate_channel,
         compute_contention_pdr,
         compute_contention_latency,
+        _bianchi_tau_saturated,
+        _bianchi_collision_probability,
+        _solve_dsrc_csma,
+        _sbsps_collision_probability,
     )
     from config import get_tx_interval_ms
 
@@ -52,6 +60,7 @@ if SIMPY_AVAILABLE:
 # =============================================================================
 # PHY Configuration Tests
 # =============================================================================
+
 
 class TestPHYConfig:
     """Tests for PHY-layer configuration."""
@@ -100,6 +109,7 @@ class TestPHYConfig:
 # PHY Helper Functions Tests
 # =============================================================================
 
+
 class TestPHYHelperFunctions:
     """Tests for PHY-layer helper functions."""
 
@@ -122,20 +132,28 @@ class TestPHYHelperFunctions:
 
     def test_can_transmit_at_limit(self):
         """Should return True for packets at exact TX limit."""
-        max_5g = calculate_tx_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        max_5g = calculate_tx_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
         assert can_transmit(max_5g, RATType.FiveG)
 
     def test_can_transmit_over_limit(self):
         """Should return False for packets over TX limit."""
-        max_5g = calculate_tx_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        max_5g = calculate_tx_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
         assert not can_transmit(max_5g + 1, RATType.FiveG)
 
-        max_pc5 = calculate_tx_capacity_bytes(RATType.PC5, get_tx_interval_ms(RATType.PC5))
+        max_pc5 = calculate_tx_capacity_bytes(
+            RATType.PC5, get_tx_interval_ms(RATType.PC5)
+        )
         assert not can_transmit(max_pc5 + 1, RATType.PC5)
 
     def test_get_queue_capacity_packets(self):
         """Should calculate queue capacity in packets."""
-        queue_bytes = calculate_queue_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        queue_bytes = calculate_queue_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
         capacity = get_queue_capacity_packets(RATType.FiveG, 1000)
         expected = queue_bytes // 1000
         assert capacity == expected
@@ -172,9 +190,17 @@ class TestPHYHelperFunctions:
 
     def test_get_base_latency_ms(self):
         """Should return base latency for each RAT."""
-        assert get_base_latency_ms(RATType.FiveG) == RAT_PHY_CONFIG["5g"]["base_latency_ms"]
-        assert get_base_latency_ms(RATType.DSRC) == RAT_PHY_CONFIG["dsrc"]["base_latency_ms"]
-        assert get_base_latency_ms(RATType.PC5) == RAT_PHY_CONFIG["pc5"]["base_latency_ms"]
+        assert (
+            get_base_latency_ms(RATType.FiveG)
+            == RAT_PHY_CONFIG["5g"]["base_latency_ms"]
+        )
+        assert (
+            get_base_latency_ms(RATType.DSRC)
+            == RAT_PHY_CONFIG["dsrc"]["base_latency_ms"]
+        )
+        assert (
+            get_base_latency_ms(RATType.PC5) == RAT_PHY_CONFIG["pc5"]["base_latency_ms"]
+        )
 
     def test_dsrc_lowest_latency(self):
         """DSRC should have lowest base latency (contention-based)."""
@@ -185,6 +211,7 @@ class TestPHYHelperFunctions:
 # =============================================================================
 # RB-Based Capacity Model Tests
 # =============================================================================
+
 
 class TestRBCapacityModel:
     """Tests for RB-based PHY capacity calculation."""
@@ -203,9 +230,9 @@ class TestRBCapacityModel:
         assert bits == int(expected)
 
     def test_dsrc_uses_ofdm_capacity_model(self):
-        """DSRC should use OFDM formula: 52 subcarriers x 125 sym/ms x QPSK x 1/2 = 6500 bits/ms."""
+        """DSRC should use IEEE 802.11p OFDM formula: 48 data subcarriers x 125 sym/ms x QPSK x 1/2 = 6000 bits/ms."""
         bits = calculate_subframe_capacity_bits(RATType.DSRC)
-        assert bits == 6500
+        assert bits == 6000
 
     def test_tx_capacity_bytes_pc5(self):
         """PC5 TX capacity for 100ms interval."""
@@ -222,26 +249,34 @@ class TestRBCapacityModel:
         assert bytes_100ms == expected
 
     def test_tx_capacity_bytes_dsrc(self):
-        """DSRC TX capacity for 100ms interval."""
+        """DSRC TX capacity for 100ms interval (6.0 Mbps = 75000 B/100ms)."""
         bytes_100ms = calculate_tx_capacity_bytes(RATType.DSRC, 100)
-        expected = (6500 * 100) // 8
+        expected = (6000 * 100) // 8
         assert bytes_100ms == expected
-        assert bytes_100ms == 81250
+        assert bytes_100ms == 75000
 
     def test_queue_capacity_is_multiple_of_tx(self):
         """Queue capacity should be a multiple of TX capacity."""
         for rat in [RATType.PC5, RATType.FiveG, RATType.DSRC]:
             tx_capacity = calculate_tx_capacity_bytes(rat, get_tx_interval_ms(rat))
-            queue_capacity = calculate_queue_capacity_bytes(rat, get_tx_interval_ms(rat))
+            queue_capacity = calculate_queue_capacity_bytes(
+                rat, get_tx_interval_ms(rat)
+            )
             config = get_phy_config(rat)
             multiplier = config.get("queue_multiplier", 2)
             assert queue_capacity == tx_capacity * multiplier
 
     def test_capacity_ordering(self):
         """5G should have highest capacity, PC5 lowest."""
-        tx_5g = calculate_tx_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
-        tx_dsrc = calculate_tx_capacity_bytes(RATType.DSRC, get_tx_interval_ms(RATType.DSRC))
-        tx_pc5 = calculate_tx_capacity_bytes(RATType.PC5, get_tx_interval_ms(RATType.PC5))
+        tx_5g = calculate_tx_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
+        tx_dsrc = calculate_tx_capacity_bytes(
+            RATType.DSRC, get_tx_interval_ms(RATType.DSRC)
+        )
+        tx_pc5 = calculate_tx_capacity_bytes(
+            RATType.PC5, get_tx_interval_ms(RATType.PC5)
+        )
         assert tx_5g > tx_dsrc
         assert tx_dsrc > tx_pc5
 
@@ -260,6 +295,7 @@ class TestRBCapacityModel:
 # =============================================================================
 # Channel Contention Tests
 # =============================================================================
+
 
 class TestComputeChannelUtilization:
     """Tests for compute_channel_utilization."""
@@ -299,7 +335,9 @@ class TestAllocateChannel:
     def test_5g_defers_excess(self):
         """5G should defer vehicles when demand exceeds capacity."""
         rng = np.random.RandomState(42)
-        cap = calculate_tx_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        cap = calculate_tx_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
         demands = [cap] * 3
         results = allocate_channel(demands, RATType.FiveG, rng)
         transmitted = sum(1 for r in results if r.transmitted)
@@ -361,11 +399,15 @@ class TestComputeContentionPdr:
         result = compute_contention_pdr(0.99, 0.5, RATType.FiveG, 20)
         assert result == 0.99
 
-    def test_pc5_birthday_degradation(self):
-        """PC5 should degrade PDR via birthday-problem (subchannel, subframe) collisions."""
-        result = compute_contention_pdr(0.99, 1.0, RATType.PC5, 20)
-        # 100 resource slots (5 subch × 20 subframes): 0.99 × 0.826 ≈ 0.82
-        assert 0.7 < result < 0.95
+    def test_pc5_sbsps_degradation(self):
+        """PC5 SB-SPS should show low loss under moderate load and steep loss at saturation."""
+        pdr_light = compute_contention_pdr(0.99, 0.4, RATType.PC5, 8)
+        pdr_sat = compute_contention_pdr(0.99, 1.0, RATType.PC5, 20)
+        pdr_overload = compute_contention_pdr(0.99, 1.9, RATType.PC5, 20)
+        assert pdr_light > 0.95
+        assert 0.55 < pdr_sat < 0.85
+        assert pdr_overload < 0.20
+        assert pdr_light > pdr_sat > pdr_overload
 
     def test_dsrc_cbr_degradation(self):
         """DSRC should degrade PDR with moderate utilization."""
@@ -376,11 +418,21 @@ class TestComputeContentionPdr:
         """Zero PDR should remain zero."""
         assert compute_contention_pdr(0.0, 0.5, RATType.PC5, 10) == 0.0
 
-    def test_ordering_5g_best_dsrc_worst(self):
-        """With N=20, 5G (scheduled) best, DSRC (CSMA/CA) worst, PC5 mid."""
-        pdr_5g = compute_contention_pdr(0.99, 0.5, RATType.FiveG, 20)
-        pdr_dsrc = compute_contention_pdr(0.99, 0.5, RATType.DSRC, 20)
-        pdr_pc5 = compute_contention_pdr(0.99, 1.9, RATType.PC5, 20)
+    def test_ordering_at_equal_packet_demand(self):
+        """With N=20 @ 1024B, 5G (scheduled, low util) best, PC5 SB-SPS beats DSRC broadcast."""
+        demands = [1024] * 20
+        u_5g = compute_channel_utilization(20, demands, RATType.FiveG)
+        u_pc5 = compute_channel_utilization(20, demands, RATType.PC5)
+        u_dsrc = compute_channel_utilization(20, demands, RATType.DSRC)
+        pdr_5g = compute_contention_pdr(
+            0.99, u_5g, RATType.FiveG, 20, packet_size_bytes=1024
+        )
+        pdr_pc5 = compute_contention_pdr(
+            0.99, u_pc5, RATType.PC5, 20, packet_size_bytes=1024
+        )
+        pdr_dsrc = compute_contention_pdr(
+            0.99, u_dsrc, RATType.DSRC, 20, packet_size_bytes=1024
+        )
         assert pdr_5g > pdr_pc5 > pdr_dsrc
 
 
@@ -393,9 +445,15 @@ class TestComputeContentionLatency:
             assert compute_contention_latency(10.0, 0.5, 1, rat) == 10.0
 
     def test_5g_scheduling_delay(self):
-        """5G should add scheduling delay proportional to N."""
-        result = compute_contention_latency(10.0, 0.001, 20, RATType.FiveG)
-        assert result == pytest.approx(10.0 + 19 * 0.5 / 2, abs=0.01)
+        """5G OFDMA scheduling delay should grow with N and utilization."""
+        lat_low_u = compute_contention_latency(10.0, 0.001, 20, RATType.FiveG)
+        lat_high_u = compute_contention_latency(10.0, 0.85, 20, RATType.FiveG)
+        lat_more_n = compute_contention_latency(10.0, 0.001, 40, RATType.FiveG)
+        # At negligible utilization, delay is dominated by OFDMA multiplexing:
+        # slot_ms * (N - 1) / (2 * max_ues_per_slot) = 1.0 * 19 / 16 = 1.1875 ms
+        assert lat_low_u == pytest.approx(10.0 + 19 / 16.0, abs=0.05)
+        assert lat_high_u > lat_low_u
+        assert lat_more_n > lat_low_u
 
     def test_dsrc_backoff_scaling(self):
         """DSRC latency should increase with utilization and vehicles."""
@@ -404,6 +462,228 @@ class TestComputeContentionLatency:
         assert lat_high > lat_low
 
     def test_pc5_collision_delay(self):
-        """PC5 should add re-sensing delay based on collision probability."""
+        """PC5 should add re-sensing/selection delay based on SB-SPS load."""
         result = compute_contention_latency(10.0, 1.0, 10, RATType.PC5)
         assert result > 10.0
+
+
+# =============================================================================
+# New Rigorous Contention Model Tests (Bianchi, 802.11p, SB-SPS, 5G OFDMA)
+# =============================================================================
+
+
+class TestBianchiAndDSRCSolver:
+    """Tests for convergence, singularity-freedom, and 802.11p CSMA/CA physics."""
+
+    @pytest.mark.parametrize("n", [2, 3, 5, 6, 10, 15, 20, 50, 100])
+    def test_bianchi_unicast_exact_fixed_point_convergence(self, n):
+        """Bisection solver must satisfy Bianchi's fixed-point equation to < 1e-9 for all N."""
+        cw_min, cw_max = 15, 1023
+        w0 = cw_min + 1
+        m = int(round(np.log2((cw_max + 1) / (cw_min + 1))))
+        p = _bianchi_collision_probability(
+            n, cw_min=cw_min, cw_max=cw_max, broadcast=False
+        )
+        tau = _bianchi_tau_saturated(p, w0, m)
+        residual = abs(1.0 - (1.0 - tau) ** (n - 1) - p)
+        assert 0.0 < p < 1.0
+        assert residual < 1e-9, f"Residual too large for n={n}: {residual}"
+
+    def test_bianchi_tau_smooth_at_p_half_singularity(self):
+        """_bianchi_tau_saturated must be continuous and exact at the p = 0.5 removable singularity."""
+        w0, m = 16, 6
+        tau_exact = 2.0 / (1.0 + w0 * (m / 2.0 + 1.0))  # L'Hopital limit
+        assert _bianchi_tau_saturated(0.5, w0, m) == pytest.approx(tau_exact, rel=1e-12)
+        assert _bianchi_tau_saturated(0.5 - 1e-9, w0, m) == pytest.approx(
+            tau_exact, rel=1e-7
+        )
+        assert _bianchi_tau_saturated(0.5 + 1e-9, w0, m) == pytest.approx(
+            tau_exact, rel=1e-7
+        )
+
+    def test_bianchi_monotonic_in_n(self):
+        """Saturated collision probability should strictly increase with N (both modes)."""
+        for broadcast in (True, False):
+            probs = [
+                _bianchi_collision_probability(n, broadcast=broadcast)
+                for n in [2, 5, 10, 20, 50]
+            ]
+            assert all(probs[i] < probs[i + 1] for i in range(len(probs) - 1))
+
+    def test_broadcast_vs_unicast_saturated_behavior(self):
+        """At high N, unicast exponential backoff yields lower collision prob than fixed-CW broadcast."""
+        p_bcast = _bianchi_collision_probability(20, broadcast=True)
+        p_ucast = _bianchi_collision_probability(20, broadcast=False)
+        assert p_bcast > p_ucast
+
+    def test_dsrc_nonsaturated_monotonic_and_busy_slot_latency(self):
+        """Non-saturated 802.11p solver should scale realistically in p_coll and latency."""
+        cfg = get_phy_config(RATType.DSRC)
+        p_low, d_low, _ = _solve_dsrc_csma(5, 0.34, 20, cfg)
+        p_mid, d_mid, _ = _solve_dsrc_csma(10, 0.68, 20, cfg)
+        p_sat, d_sat, _ = _solve_dsrc_csma(20, 1.37, 20, cfg)
+        assert p_low < p_mid < p_sat
+        assert d_low < d_mid < d_sat
+        # Saturated 802.11p busy-slot backoff freeze must add multi-ms delay (not <0.5ms)
+        assert d_sat > 5.0
+
+    def test_dsrc_unicast_mode_via_config(self):
+        """Setting broadcast=False should engage unicast exponential backoff with higher MAC delay."""
+        cfg_bcast = dict(get_phy_config(RATType.DSRC), broadcast=True)
+        cfg_ucast = dict(get_phy_config(RATType.DSRC), broadcast=False)
+        p_b, d_b, _ = _solve_dsrc_csma(20, 1.37, 20, cfg_bcast)
+        p_u, d_u, _ = _solve_dsrc_csma(20, 1.37, 20, cfg_ucast)
+        assert p_u < p_b
+        assert d_u > d_b
+
+    def test_dsrc_tx_time_uses_80211p_headers_not_hardcoded_9us(self):
+        """calculate_tx_time_ms for DSRC should include PLCP + MAC hdr + AIFS at 6.0 Mbps."""
+        cfg = get_phy_config(RATType.DSRC)
+        pkt_bytes = 1024
+        expected = (
+            cfg["phy_header_us"] / 1000.0
+            + ((pkt_bytes + cfg["mac_header_bytes"]) * 8) / 6000.0
+            + cfg["aifs_us"] / 1000.0
+        )
+        assert calculate_tx_time_ms(pkt_bytes, RATType.DSRC) == pytest.approx(
+            expected, rel=1e-9
+        )
+
+
+class TestPC5SBSPS:
+    """Tests for analytical and stateful 3GPP Mode 4 SB-SPS."""
+
+    def test_pc5_utilization_independent_of_per_ue_n_subchannels(self, monkeypatch):
+        """compute_channel_utilization for PC5 must use full channel (n_subchannels_total), not double-count."""
+        u_1 = compute_channel_utilization(10, [1024] * 10, RATType.PC5)
+        monkeypatch.setitem(RAT_PHY_CONFIG["pc5"], "n_subchannels", 2)
+        u_2 = compute_channel_utilization(10, [1024] * 10, RATType.PC5)
+        assert u_2 == pytest.approx(u_1, rel=1e-6)
+
+    def test_pc5_analytical_sensing_vs_overload(self):
+        """SB-SPS sensing keeps collisions very low below 75% load and rises steeply above 80%."""
+        p_low = _sbsps_collision_probability(n_vehicles=10, n_csr=20, rri_ms=20)
+        p_edge = _sbsps_collision_probability(n_vehicles=18, n_csr=20, rri_ms=20)
+        p_over = _sbsps_collision_probability(n_vehicles=30, n_csr=20, rri_ms=20)
+        assert p_low < 0.03
+        assert p_low < p_edge < p_over
+        assert p_over > 0.60
+
+    def test_pc5_tx_interval_override_affects_pdr(self):
+        """Shorter tx_interval_ms shrinks CSR pool and increases SB-SPS collisions."""
+        pdr_20ms = compute_contention_pdr(
+            0.99,
+            0.5,
+            RATType.PC5,
+            10,
+            tx_interval_ms=20,
+            packet_size_bytes=1024,
+        )
+        pdr_10ms = compute_contention_pdr(
+            0.99,
+            1.0,
+            RATType.PC5,
+            10,
+            tx_interval_ms=10,
+            packet_size_bytes=1024,
+        )
+        assert pdr_10ms < pdr_20ms
+
+    def test_pc5_half_duplex_flag(self, monkeypatch):
+        """Enabling half_duplex (V2V mode) should apply additional delta_HD reception loss."""
+        pdr_v2i = compute_contention_pdr(
+            0.99, 0.25, RATType.PC5, 5, packet_size_bytes=1024
+        )
+        monkeypatch.setitem(RAT_PHY_CONFIG["pc5"], "half_duplex", True)
+        pdr_v2v = compute_contention_pdr(
+            0.99, 0.25, RATType.PC5, 5, packet_size_bytes=1024
+        )
+        # 1 subframe / 20 subframes = 5% HD loss
+        assert pdr_v2v == pytest.approx(pdr_v2i * 0.95, rel=1e-6)
+
+    def test_stateful_pool_persists_reservations_while_rc_positive(self):
+        """Stateful SBSPSResourcePool should keep CSR indices fixed while RC > 0."""
+        pool = SBSPSResourcePool()
+        rng = np.random.RandomState(42)
+        demands = {v: 1024 for v in range(5)}
+
+        alloc0 = pool.step(demands, rng, tx_interval_ms=20)
+        assert all(a.reselected for a in alloc0.values())
+        initial_csrs = {v: pool.reservations[v].csr_idx for v in range(5)}
+
+        # Minimum RC at 20ms RRI is 25, so step 2 must keep all CSRs without reselecting
+        alloc1 = pool.step(demands, rng, tx_interval_ms=20)
+        assert all(not a.reselected for a in alloc1.values())
+        for v in range(5):
+            assert pool.reservations[v].csr_idx == initial_csrs[v]
+
+    def test_stateful_pool_sensing_avoids_occupied_csrs(self):
+        """A newly joining vehicle should sense and avoid already-occupied CSRs when free slots exist."""
+        pool = SBSPSResourcePool()
+        rng = np.random.RandomState(7)
+        # 10 vehicles occupy 10 of 20 CSRs (50% load -> 10 free CSRs >= min_cand=4)
+        for v in range(10):
+            pool.step({i: 1024 for i in range(v + 1)}, rng, tx_interval_ms=20)
+        csrs = [pool.reservations[v].csr_idx for v in range(10)]
+        assert (
+            len(set(csrs)) == 10
+        ), "Staggered sensing arrivals should pick 10 distinct CSRs"
+
+    def test_stateful_pool_releases_departed_vehicles_and_handles_growth(self):
+        """Departed vehicles free their CSRs; packet size growth forces reselection."""
+        pool = SBSPSResourcePool()
+        rng = np.random.RandomState(11)
+        pool.step({0: 1024, 1: 1024}, rng, tx_interval_ms=20)
+        assert set(pool.reservations.keys()) == {0, 1}
+
+        # Vehicle 1 leaves PC5, vehicle 0 grows from 1024B (5 slots) to 2048B (10 slots)
+        alloc = pool.step({0: 2048}, rng, tx_interval_ms=20)
+        assert set(pool.reservations.keys()) == {0}
+        assert alloc[0].reselected is True
+        assert pool.reservations[0].slots_needed == 10
+
+    def test_stateful_pool_agrees_with_analytical_model(self):
+        """Monte Carlo collision rate of SBSPSResourcePool should track analytical _sbsps_collision_probability."""
+        n_csr = 20  # 1024B packets @ 20ms RRI -> 20 CSRs
+        for n_veh in (10, 20, 30):
+            pool = SBSPSResourcePool()
+            rng = np.random.RandomState(100 + n_veh)
+            demands = {v: 1024 for v in range(n_veh)}
+            # Warm up beyond several RC cycles
+            for _ in range(250):
+                pool.step(demands, rng, tx_interval_ms=20)
+            colls = 0
+            total = 0
+            for _ in range(800):
+                allocs = pool.step(demands, rng, tx_interval_ms=20)
+                for a in allocs.values():
+                    total += 1
+                    if a.collision:
+                        colls += 1
+            p_sim = colls / total
+            p_ana = _sbsps_collision_probability(n_veh, n_csr=n_csr, rri_ms=20)
+            assert (
+                abs(p_sim - p_ana) < 0.12
+            ), f"n={n_veh}: sim={p_sim:.3f} vs ana={p_ana:.3f}"
+
+
+class TestFiveGContention:
+    """Tests for 5G NR OFDMA overload PDR and queueing latency."""
+
+    def test_5g_overload_reduces_pdr_proportionally(self):
+        """5G should keep base PDR for u <= 1.0 and drop proportionally (1/u) for u > 1.0."""
+        assert compute_contention_pdr(0.99, 1.0, RATType.FiveG, 50) == 0.99
+        assert compute_contention_pdr(0.99, 2.0, RATType.FiveG, 50) == pytest.approx(
+            0.99 / 2.0
+        )
+
+    def test_5g_latency_bounded_at_overload(self):
+        """5G M/D/1 queueing delay should saturate cleanly at queue_multiplier * tx_interval."""
+        lat_over1 = compute_contention_latency(
+            10.0, 1.0, 20, RATType.FiveG, tx_interval_ms=50
+        )
+        lat_over2 = compute_contention_latency(
+            10.0, 2.5, 20, RATType.FiveG, tx_interval_ms=50
+        )
+        assert lat_over1 == pytest.approx(lat_over2)
+        assert lat_over1 > 100.0  # base 10 + queue cap 100 + multiplex

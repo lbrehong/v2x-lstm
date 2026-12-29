@@ -13,6 +13,7 @@ Tests cover:
 Uses mocking for model-dependent functionality to ensure tests run
 without requiring trained models.
 """
+
 import pytest
 import numpy as np
 from unittest.mock import Mock, patch, MagicMock
@@ -22,25 +23,33 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api_types import (
-    RATType, NetworkState, QueueContext, RATDecision,
-    PacketSizeDecision, TransmissionOutcome,
+    RATType,
+    NetworkState,
+    QueueContext,
+    RATDecision,
+    PacketSizeDecision,
+    TransmissionOutcome,
 )
 from config import (
-    PDR_RELIABILITY_THRESHOLD, PDR_AVAILABILITY_THRESHOLD,
-    LATENCY_TIE_MARGIN_MS, TIMESTEPS, PACKET_SIZE_BOUNDS,
+    PDR_RELIABILITY_THRESHOLD,
+    PDR_AVAILABILITY_THRESHOLD,
+    LATENCY_TIE_MARGIN_MS,
+    TIMESTEPS,
+    PACKET_SIZE_BOUNDS,
 )
 
 
 class TestRATSelectionAPIInitialization:
     """Tests for RATSelectionAPI initialization."""
 
-    @patch('selection.api.get_latest_model')
-    @patch('selection.api.load_model')
+    @patch("selection.api.get_latest_model")
+    @patch("selection.api.load_model")
     def test_api_initialization(self, mock_load_model, mock_get_latest_model):
         """API should initialize with model type and load models."""
         mock_get_latest_model.return_value = None  # No models available
 
         from selection.api import RATSelectionAPI
+
         api = RATSelectionAPI(model_type="lstm")
 
         assert api.model_type == "lstm"
@@ -49,24 +58,28 @@ class TestRATSelectionAPIInitialization:
         assert api.latency_margin == LATENCY_TIE_MARGIN_MS
         assert api.retrain_interval == 500
 
-    @patch('selection.api.get_latest_model')
-    @patch('selection.api.load_model')
+    @patch("selection.api.get_latest_model")
+    @patch("selection.api.load_model")
     def test_api_initialization_with_gru(self, mock_load_model, mock_get_latest_model):
         """API should support gru model type."""
         mock_get_latest_model.return_value = None
 
         from selection.api import RATSelectionAPI
+
         api = RATSelectionAPI(model_type="gru")
 
         assert api.model_type == "gru"
 
-    @patch('selection.api.get_latest_model')
-    @patch('selection.api.load_model')
-    def test_api_history_initialized_empty(self, mock_load_model, mock_get_latest_model):
+    @patch("selection.api.get_latest_model")
+    @patch("selection.api.load_model")
+    def test_api_history_initialized_empty(
+        self, mock_load_model, mock_get_latest_model
+    ):
         """API history should be initialized as empty for all RATs."""
         mock_get_latest_model.return_value = None
 
         from selection.api import RATSelectionAPI
+
         api = RATSelectionAPI(model_type="lstm")
 
         assert "dsrc" in api._history
@@ -80,32 +93,32 @@ class TestRATSelectionAPIInitialization:
 class TestRATSelectionAPIThresholds:
     """Tests for threshold configuration."""
 
-    @patch('selection.api.get_latest_model')
-    @patch('selection.api.load_model')
+    @patch("selection.api.get_latest_model")
+    @patch("selection.api.load_model")
     def test_set_thresholds(self, mock_load_model, mock_get_latest_model):
         """set_thresholds should update threshold values."""
         mock_get_latest_model.return_value = None
 
         from selection.api import RATSelectionAPI
+
         api = RATSelectionAPI(model_type="lstm")
 
         api.set_thresholds(
-            pdr_reliability=0.95,
-            pdr_availability=0.2,
-            latency_tie_margin_ms=2.0
+            pdr_reliability=0.95, pdr_availability=0.2, latency_tie_margin_ms=2.0
         )
 
         assert api.pdr_threshold == 0.95
         assert api.pdr_availability == 0.2
         assert api.latency_margin == 2.0
 
-    @patch('selection.api.get_latest_model')
-    @patch('selection.api.load_model')
+    @patch("selection.api.get_latest_model")
+    @patch("selection.api.load_model")
     def test_set_thresholds_partial(self, mock_load_model, mock_get_latest_model):
         """set_thresholds should only update provided values."""
         mock_get_latest_model.return_value = None
 
         from selection.api import RATSelectionAPI
+
         api = RATSelectionAPI(model_type="lstm")
 
         original_pdr_availability = api.pdr_availability
@@ -121,10 +134,12 @@ class TestStateToFeatures:
     @pytest.fixture
     def api_instance(self):
         """Create API instance with mocked model loading."""
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
+
             return RATSelectionAPI(model_type="lstm")
 
     @pytest.fixture
@@ -200,10 +215,12 @@ class TestSequenceBuilding:
     @pytest.fixture
     def api_instance(self):
         """Create API instance with mocked model loading."""
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
+
             return RATSelectionAPI(model_type="lstm")
 
     @pytest.fixture
@@ -223,7 +240,7 @@ class TestSequenceBuilding:
 
         assert sequence.shape == (1, TIMESTEPS, 4)  # PC5 has 4 features
         # First TIMESTEPS-1 should be zeros (padding)
-        assert np.all(sequence[0, :TIMESTEPS-1, :] == 0)
+        assert np.all(sequence[0, : TIMESTEPS - 1, :] == 0)
 
     def test_build_sequence_accumulates_history(self, api_instance, sample_state):
         """Multiple calls should accumulate history."""
@@ -267,10 +284,12 @@ class TestPacketSizeRecommendation:
     @pytest.fixture
     def api_instance(self):
         """Create API instance with mocked model loading."""
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
+
             return RATSelectionAPI(model_type="lstm")
 
     def test_recommend_packet_size_high_pdr(self, api_instance):
@@ -315,8 +334,9 @@ class TestRATSelectionWithMockedModels:
     @pytest.fixture
     def api_with_mock_models(self):
         """Create API with mocked models that return predictable values."""
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
 
             # Create mock models
             mock_model = Mock()
@@ -330,6 +350,7 @@ class TestRATSelectionWithMockedModels:
             mock_load.return_value = mock_model
 
             from selection.api import RATSelectionAPI
+
             api = RATSelectionAPI(model_type="lstm")
 
             # Set models manually since they're loaded via mocks
@@ -381,7 +402,9 @@ class TestRATSelectionWithMockedModels:
         decision = api_with_mock_models.select_rat(sample_state, queue_ctx)
         assert isinstance(decision, RATDecision)
 
-    def test_select_rat_with_contention_context(self, api_with_mock_models, sample_state):
+    def test_select_rat_with_contention_context(
+        self, api_with_mock_models, sample_state
+    ):
         """select_rat should accept contention context and adjust PDR filtering."""
         # Contention context: PC5 is heavily overloaded (5 vehicles, util=3.0)
         contention_ctx = {
@@ -390,14 +413,17 @@ class TestRATSelectionWithMockedModels:
             RATType.FiveG: (1, 0.05),
         }
         decision = api_with_mock_models.select_rat(
-            sample_state, contention_context=contention_ctx,
+            sample_state,
+            contention_context=contention_ctx,
         )
         assert isinstance(decision, RATDecision)
         # With heavy PC5 contention, PC5 should not be selected
         # (contention-corrected PDR will be very low)
         assert decision.selected_rat != RATType.PC5
 
-    def test_select_rat_without_contention_context(self, api_with_mock_models, sample_state):
+    def test_select_rat_without_contention_context(
+        self, api_with_mock_models, sample_state
+    ):
         """select_rat without contention context should use raw pred_pdr."""
         decision = api_with_mock_models.select_rat(sample_state)
         assert isinstance(decision, RATDecision)
@@ -410,22 +436,28 @@ class TestRATSelectionWithMockedModels:
         should unconditionally prefer 5G (scheduled access, contention-free)
         because low predictions early in simulation are model warm-up artifacts.
         """
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = "/fake/model/path.keras"
 
             # All models predict low PDR (below threshold of 0.99)
             mock_model_low = Mock()
             mock_model_low.predict.return_value = [
-                np.array([[0.1]]),   # normalized latency
+                np.array([[0.1]]),  # normalized latency
                 np.array([[0.50]]),  # PDR well below 0.99 threshold
             ]
 
             mock_load.return_value = mock_model_low
 
             from selection.api import RATSelectionAPI
+
             api = RATSelectionAPI(model_type="lstm")
-            api.models = {"dsrc": mock_model_low, "pc5": mock_model_low, "5g": mock_model_low}
+            api.models = {
+                "dsrc": mock_model_low,
+                "pc5": mock_model_low,
+                "5g": mock_model_low,
+            }
 
             contention_ctx = {
                 RATType.DSRC: (3, 0.8),
@@ -444,8 +476,9 @@ class TestRATSelectionWithMockedModels:
         the original fallback logic applies: select the RAT with the highest
         effective_pdr among those whose actual_pdr >= pdr_availability.
         """
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = "/fake/model/path.keras"
 
             # DSRC predicts highest PDR (but still below threshold)
@@ -468,6 +501,7 @@ class TestRATSelectionWithMockedModels:
             mock_load.return_value = mock_dsrc  # default for loading
 
             from selection.api import RATSelectionAPI
+
             api = RATSelectionAPI(model_type="lstm")
             api.models = {"dsrc": mock_dsrc, "pc5": mock_pc5, "5g": mock_5g}
 
@@ -484,8 +518,9 @@ class TestRATSelectionWithMockedModels:
         the 5G-preferred path cannot be taken, so the code falls through
         to the generic max(effective_pdr) fallback among available RATs.
         """
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = "/fake/model/path.keras"
 
             # Only DSRC and PC5 models, no 5G
@@ -503,6 +538,7 @@ class TestRATSelectionWithMockedModels:
             mock_load.return_value = mock_dsrc
 
             from selection.api import RATSelectionAPI
+
             api = RATSelectionAPI(model_type="lstm")
             # No 5G model loaded
             api.models = {"dsrc": mock_dsrc, "pc5": mock_pc5}
@@ -518,6 +554,52 @@ class TestRATSelectionWithMockedModels:
             assert decision.selected_rat != RATType.FiveG
             assert decision.selected_rat in (RATType.DSRC, RATType.PC5)
 
+    def test_select_rat_uses_contention_latency_and_tx_interval(self, sample_state):
+        """Contention-aware selection should rank by contention latency and respect tx_interval_ms."""
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
+            mock_get.return_value = "/fake/model/path.keras"
+
+            # Both DSRC and 5G pass high PDR, DSRC has slightly lower raw latency
+            # than 5G, but heavy 5G queueing vs uncontended DSRC (or vice versa) flips ranking.
+            mock_dsrc = Mock()
+            mock_dsrc.predict.return_value = [
+                np.array([[0.30]]),  # 7.5 ms on [0, 25]
+                np.array([[0.999]]),
+            ]
+            mock_pc5 = Mock()
+            mock_pc5.predict.return_value = [
+                np.array([[0.09]]),  # 9.0 ms on [0, 100]
+                np.array([[0.999]]),
+            ]
+            mock_5g = Mock()
+            mock_5g.predict.return_value = [
+                np.array([[0.05]]),  # 10.0 ms on [0, 200]
+                np.array([[0.999]]),
+            ]
+            mock_load.return_value = mock_dsrc
+
+            from selection.api import RATSelectionAPI
+
+            api = RATSelectionAPI(model_type="lstm")
+            api.models = {"dsrc": mock_dsrc, "pc5": mock_pc5, "5g": mock_5g}
+
+            # DSRC is heavily loaded (N=20, u=1.4 -> PDR drops well below 0.99),
+            # PC5 has 10 vehicles at tx_interval=10ms (10 CSRs -> high SB-SPS collision),
+            # while 5G is lightly loaded -> 5G must be selected.
+            contention_ctx = {
+                RATType.DSRC: (20, 1.4),
+                RATType.PC5: (10, 1.0),
+                RATType.FiveG: (20, 0.05),
+            }
+            decision = api.select_rat(
+                sample_state,
+                contention_context=contention_ctx,
+                tx_interval_ms=10,
+            )
+            assert decision.selected_rat == RATType.FiveG
+
 
 class TestOutcomeReporting:
     """Tests for transmission outcome reporting."""
@@ -525,10 +607,12 @@ class TestOutcomeReporting:
     @pytest.fixture
     def api_instance(self):
         """Create API instance with mocked model loading."""
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
+
             return RATSelectionAPI(model_type="lstm")
 
     def test_report_outcome_buffers(self, api_instance):
@@ -618,6 +702,7 @@ class TestJointController:
     def test_joint_controller_creation(self, mock_rat_selector):
         """JointController should be created with RAT selector."""
         from selection.api import JointController
+
         controller = JointController(mock_rat_selector)
 
         assert controller.rat_selector == mock_rat_selector
@@ -626,6 +711,7 @@ class TestJointController:
     def test_joint_controller_with_queue_sim(self, mock_rat_selector, mock_queue_sim):
         """JointController should accept queue simulator."""
         from selection.api import JointController
+
         controller = JointController(mock_rat_selector, mock_queue_sim)
 
         assert controller.queue_sim == mock_queue_sim
@@ -633,6 +719,7 @@ class TestJointController:
     def test_process_transmission_without_queue_sim(self, mock_rat_selector):
         """process_transmission should work without queue simulator."""
         from selection.api import JointController
+
         controller = JointController(mock_rat_selector)
 
         state = NetworkState(
@@ -647,9 +734,12 @@ class TestJointController:
         assert packet_decision is None
         mock_rat_selector.select_rat.assert_called_once()
 
-    def test_process_transmission_with_queue_sim(self, mock_rat_selector, mock_queue_sim):
+    def test_process_transmission_with_queue_sim(
+        self, mock_rat_selector, mock_queue_sim
+    ):
         """process_transmission should coordinate with queue simulator."""
         from selection.api import JointController
+
         controller = JointController(mock_rat_selector, mock_queue_sim)
 
         state = NetworkState(
@@ -668,6 +758,7 @@ class TestJointController:
     def test_report_outcome_to_both(self, mock_rat_selector, mock_queue_sim):
         """report_outcome should report to both RAT selector and queue sim."""
         from selection.api import JointController
+
         controller = JointController(mock_rat_selector, mock_queue_sim)
 
         state = NetworkState(
@@ -696,10 +787,12 @@ class TestConfidenceComputation:
     @pytest.fixture
     def api_instance(self):
         """Create API instance with mocked model loading."""
-        with patch('selection.api.get_latest_model') as mock_get, \
-             patch('selection.api.load_model') as mock_load:
+        with patch("selection.api.get_latest_model") as mock_get, patch(
+            "selection.api.load_model"
+        ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
+
             return RATSelectionAPI(model_type="lstm")
 
     def test_confidence_unavailable_rat(self, api_instance):
@@ -710,11 +803,7 @@ class TestConfidenceComputation:
             longitude=1.467,
         )
 
-        confidence = api_instance._compute_confidence(
-            RATType.UNAVAILABLE,
-            {},
-            state
-        )
+        confidence = api_instance._compute_confidence(RATType.UNAVAILABLE, {}, state)
 
         assert confidence == 0.0
 
@@ -732,9 +821,7 @@ class TestConfidenceComputation:
         }
 
         confidence = api_instance._compute_confidence(
-            RATType.PC5,
-            all_predictions,
-            state
+            RATType.PC5, all_predictions, state
         )
 
         # Confidence should be relatively high
@@ -753,8 +840,6 @@ class TestConfidenceComputation:
         for pdr in [0.0, 0.5, 0.99, 1.0]:
             all_predictions = {RATType.PC5: (10.0, pdr)}
             confidence = api_instance._compute_confidence(
-                RATType.PC5,
-                all_predictions,
-                state
+                RATType.PC5, all_predictions, state
             )
             assert 0.0 <= confidence <= 1.0

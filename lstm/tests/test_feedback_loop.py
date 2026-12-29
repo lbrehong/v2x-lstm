@@ -14,6 +14,7 @@ Tests cover:
 Uses mocking for model-dependent functionality to ensure tests run
 without requiring trained models or real data files.
 """
+
 import os
 import sys
 import random
@@ -25,13 +26,20 @@ from unittest.mock import Mock, patch, MagicMock, PropertyMock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from api_types import RATType, NetworkState, RATDecision, QueueContext, PacketSizeDecision
+from api_types import (
+    RATType,
+    NetworkState,
+    RATDecision,
+    QueueContext,
+    PacketSizeDecision,
+)
 from config import TIMESTEPS
 
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
+
 
 @pytest.fixture
 def sample_state():
@@ -94,42 +102,49 @@ def super_merged_csv(tmp_path):
 # Tests for _actual_latency
 # ---------------------------------------------------------------------------
 
+
 class TestActualLatency:
     """Tests for _actual_latency helper."""
 
     def test_dsrc_latency(self, sample_state):
         """DSRC should return dsrc_latency_ms from the state."""
         from scripts.feedback_loop import _actual_latency
+
         result = _actual_latency(sample_state, RATType.DSRC)
         assert result == 12.5
 
     def test_pc5_latency(self, sample_state):
         """PC5 should return pc5_latency_ms from the state."""
         from scripts.feedback_loop import _actual_latency
+
         result = _actual_latency(sample_state, RATType.PC5)
         assert result == 9.3
 
     def test_fiveg_latency(self, sample_state):
         """FiveG should return fiveg_latency_ms from the state."""
         from scripts.feedback_loop import _actual_latency
+
         result = _actual_latency(sample_state, RATType.FiveG)
         assert result == 18.0
 
     def test_unavailable_returns_none(self, sample_state):
         """UNAVAILABLE RAT should return None."""
         from scripts.feedback_loop import _actual_latency
+
         result = _actual_latency(sample_state, RATType.UNAVAILABLE)
         assert result is None
 
     def test_missing_measurement_returns_none(self, partial_state):
         """RAT with no measurement in state should return None."""
         from scripts.feedback_loop import _actual_latency
+
         assert _actual_latency(partial_state, RATType.DSRC) is None
         assert _actual_latency(partial_state, RATType.FiveG) is None
 
     def test_present_measurement_in_partial_state(self, partial_state):
         """RAT that does have a measurement should still return it."""
         from scripts.feedback_loop import _actual_latency
+
         assert _actual_latency(partial_state, RATType.PC5) == 10.0
 
 
@@ -137,48 +152,56 @@ class TestActualLatency:
 # Tests for _actual_pdr
 # ---------------------------------------------------------------------------
 
+
 class TestActualPdr:
     """Tests for _actual_pdr helper."""
 
     def test_dsrc_pdr(self, sample_state):
         """DSRC should return dsrc_pdr from the state."""
         from scripts.feedback_loop import _actual_pdr
+
         result = _actual_pdr(sample_state, RATType.DSRC)
         assert result == 0.97
 
     def test_pc5_pdr(self, sample_state):
         """PC5 should return pc5_pdr from the state."""
         from scripts.feedback_loop import _actual_pdr
+
         result = _actual_pdr(sample_state, RATType.PC5)
         assert result == 0.995
 
     def test_fiveg_pdr(self, sample_state):
         """FiveG should return fiveg_pdr from the state."""
         from scripts.feedback_loop import _actual_pdr
+
         result = _actual_pdr(sample_state, RATType.FiveG)
         assert result == 0.99
 
     def test_unavailable_returns_none(self, sample_state):
         """UNAVAILABLE RAT should return None."""
         from scripts.feedback_loop import _actual_pdr
+
         result = _actual_pdr(sample_state, RATType.UNAVAILABLE)
         assert result is None
 
     def test_missing_measurement_returns_none(self, partial_state):
         """RAT with no PDR in state should return None."""
         from scripts.feedback_loop import _actual_pdr
+
         assert _actual_pdr(partial_state, RATType.DSRC) is None
         assert _actual_pdr(partial_state, RATType.FiveG) is None
 
     def test_present_measurement_in_partial_state(self, partial_state):
         """RAT that does have a PDR should still return it."""
         from scripts.feedback_loop import _actual_pdr
+
         assert _actual_pdr(partial_state, RATType.PC5) == 0.98
 
 
 # ---------------------------------------------------------------------------
 # Tests for _simulate_tx
 # ---------------------------------------------------------------------------
+
 
 class TestSimulateTx:
     """Tests for _simulate_tx transmission simulation."""
@@ -216,7 +239,9 @@ class TestSimulateTx:
         for rat in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
             for size in [512, 1024, 2048, 4096]:
                 _, latency, _ = _simulate_tx(rat, size, 0.99, 1000, 0.8)
-                assert latency > 0, f"Latency should be positive for {rat.value}, size={size}"
+                assert (
+                    latency > 0
+                ), f"Latency should be positive for {rat.value}, size={size}"
 
     def test_corrected_pdr_bounded_zero_one(self):
         """Corrected PDR should be in [0, 1]."""
@@ -226,11 +251,15 @@ class TestSimulateTx:
         for pdr in [0.0, 0.5, 0.95, 0.99, 1.0]:
             for size in [500, 1000, 2000, 4096]:
                 _, _, corrected_pdr = _simulate_tx(
-                    RATType.FiveG, size, pdr, 1000, 0.8,
+                    RATType.FiveG,
+                    size,
+                    pdr,
+                    1000,
+                    0.8,
                 )
-                assert 0.0 <= corrected_pdr <= 1.0, (
-                    f"Corrected PDR out of range for pdr={pdr}, size={size}"
-                )
+                assert (
+                    0.0 <= corrected_pdr <= 1.0
+                ), f"Corrected PDR out of range for pdr={pdr}, size={size}"
 
     def test_deterministic_with_seed(self):
         """Same seed should produce the same results."""
@@ -272,7 +301,9 @@ class TestSimulateTx:
             fiveg_latencies.append(lat_5g)
 
         # They should differ because base latencies and jitter ranges differ
-        assert np.mean(dsrc_latencies) != pytest.approx(np.mean(fiveg_latencies), abs=0.01)
+        assert np.mean(dsrc_latencies) != pytest.approx(
+            np.mean(fiveg_latencies), abs=0.01
+        )
 
     def test_larger_packet_increases_latency(self):
         """Larger packets should generally produce higher latency due to size_factor."""
@@ -293,7 +324,11 @@ class TestSimulateTx:
         for i in range(20):
             random.seed(i)
             delivered, _, corrected_pdr = _simulate_tx(
-                RATType.FiveG, 1000, 0.0, 1000, 0.8,
+                RATType.FiveG,
+                1000,
+                0.0,
+                1000,
+                0.8,
             )
             assert corrected_pdr == 0.0
             assert delivered is False
@@ -303,11 +338,13 @@ class TestSimulateTx:
 # Tests for _retrain_model
 # ---------------------------------------------------------------------------
 
+
 class TestRetrainModel:
     """Tests for _retrain_model helper."""
 
-    def _make_retrain_mock(self, rat, n_samples, n_features, model_type="lstm",
-                           eval_return=None):
+    def _make_retrain_mock(
+        self, rat, n_samples, n_features, model_type="lstm", eval_return=None
+    ):
         """Build mock model + api with all fields needed by _retrain_model."""
         from config import create_latency_scaler
 
@@ -354,7 +391,9 @@ class TestRetrainModel:
         retrain_log = []
 
         with patch("scripts.feedback_loop.MODEL_DIR", "/tmp/test_models"):
-            _retrain_model(mock_api, "pc5", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log)
+            _retrain_model(
+                mock_api, "pc5", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log
+            )
 
         assert len(retrain_log) == 1
         entry = retrain_log[0]
@@ -388,7 +427,8 @@ class TestRetrainModel:
         from scripts.feedback_loop import _retrain_model
 
         mock_api, mock_model, x, y_lat, y_pdr = self._make_retrain_mock(
-            "dsrc", 5, 6, model_type="gru")
+            "dsrc", 5, 6, model_type="gru"
+        )
 
         _retrain_model(mock_api, "dsrc", x, y_lat, y_pdr, cycle=2, retrain_log=[])
 
@@ -400,11 +440,14 @@ class TestRetrainModel:
         from scripts.feedback_loop import _retrain_model
 
         mock_api, _, x, y_lat, y_pdr = self._make_retrain_mock(
-            "5g", 3, 6, eval_return=0.07)  # scalar, not list
+            "5g", 3, 6, eval_return=0.07
+        )  # scalar, not list
         retrain_log = []
 
         with patch("scripts.feedback_loop.MODEL_DIR", "/tmp/test_models"):
-            _retrain_model(mock_api, "5g", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log)
+            _retrain_model(
+                mock_api, "5g", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log
+            )
 
         assert retrain_log[0]["loss_before"] == pytest.approx(0.07)
         # Per-head before metrics should be None for scalar evaluate
@@ -415,6 +458,7 @@ class TestRetrainModel:
 # Tests for run_feedback_loop (integration, heavily mocked)
 # ---------------------------------------------------------------------------
 
+
 class TestRunFeedbackLoop:
     """Integration tests for run_feedback_loop with mocked components."""
 
@@ -423,7 +467,7 @@ class TestRunFeedbackLoop:
         mock_model = Mock()
         # predict returns [latency_array, pdr_array]
         mock_model.predict.return_value = [
-            np.array([[0.3]]),   # normalized latency
+            np.array([[0.3]]),  # normalized latency
             np.array([[0.96]]),  # PDR
         ]
         mock_history = Mock()
@@ -501,7 +545,8 @@ class TestRunFeedbackLoop:
         mock_dtmc.current_size = 1024
         mock_dtmc.get_window_pdr.return_value = 0.97
         mock_dtmc.get_statistics.return_value = {
-            "mean_state": 0.5, "stay_count": 10,
+            "mean_state": 0.5,
+            "stay_count": 10,
         }
         mock_dtmc.history = [(0, 0, 0.97, "stay"), (1, 1, 0.99, "increase")]
         mock_dtmc.size_levels = np.array([512, 1024, 2048, 4096])
@@ -531,10 +576,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -545,11 +593,20 @@ class TestRunFeedbackLoop:
 
         assert isinstance(summary, dict)
         expected_keys = [
-            "input_file", "model_type", "seed", "total_rows",
-            "processed", "successful", "achieved_pdr",
-            "mean_sim_latency", "mean_pred_latency",
-            "successful_bytes", "throughput_bytes_per_s", "mean_packet_size",
-            "rat_switches", "retrain_cycles_total",
+            "input_file",
+            "model_type",
+            "seed",
+            "total_rows",
+            "processed",
+            "successful",
+            "achieved_pdr",
+            "mean_sim_latency",
+            "mean_pred_latency",
+            "successful_bytes",
+            "throughput_bytes_per_s",
+            "mean_packet_size",
+            "rat_switches",
+            "retrain_cycles_total",
         ]
         for key in expected_keys:
             assert key in summary, f"Missing key: {key}"
@@ -564,10 +621,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -580,7 +640,9 @@ class TestRunFeedbackLoop:
         summary_path = os.path.join(output_dir, "feedback_loop_summary.csv")
 
         assert os.path.exists(log_path), "feedback_loop_log.csv should be created"
-        assert os.path.exists(summary_path), "feedback_loop_summary.csv should be created"
+        assert os.path.exists(
+            summary_path
+        ), "feedback_loop_summary.csv should be created"
 
         # Verify log has content
         log_df = pd.read_csv(log_path)
@@ -596,10 +658,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -609,7 +674,9 @@ class TestRunFeedbackLoop:
             )
 
         dtmc_path = os.path.join(output_dir, "feedback_dtmc_transitions.csv")
-        assert os.path.exists(dtmc_path), "feedback_dtmc_transitions.csv should be created"
+        assert os.path.exists(
+            dtmc_path
+        ), "feedback_dtmc_transitions.csv should be created"
         dtmc_df = pd.read_csv(dtmc_path)
         expected_cols = ["rat", "step", "state", "packet_size", "pdr", "action"]
         for col in expected_cols:
@@ -627,10 +694,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -653,10 +723,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -679,10 +752,15 @@ class TestRunFeedbackLoop:
             output_dir = str(tmp_path / f"output_{run_idx}")
             model_dir = str(tmp_path / f"models_{run_idx}")
 
-            with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-                 patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-                 patch("config.OUTPUT_DIR", output_dir), \
-                 patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+            with patch(
+                "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+            ), patch(
+                "scripts.feedback_loop.QueueSimulator", return_value=mock_qsim
+            ), patch(
+                "config.OUTPUT_DIR", output_dir
+            ), patch(
+                "scripts.feedback_loop.MODEL_DIR", model_dir
+            ):
 
                 s = run_feedback_loop(
                     input_csv=super_merged_csv,
@@ -702,6 +780,7 @@ class TestRunFeedbackLoop:
         mock_api = self._make_mock_api()
         # Make the first 5 calls return UNAVAILABLE, rest return PC5
         call_count = {"n": 0}
+
         def side_effect_select_rat(state, queue_ctx=None):
             call_count["n"] += 1
             if call_count["n"] <= 5:
@@ -728,10 +807,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -754,10 +836,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -775,6 +860,7 @@ class TestRunFeedbackLoop:
         mock_api = self._make_mock_api()
 
         call_idx = {"n": 0}
+
         def alternating_select_rat(state, queue_ctx=None):
             call_idx["n"] += 1
             rat = RATType.PC5 if call_idx["n"] % 2 == 0 else RATType.DSRC
@@ -793,10 +879,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -818,10 +907,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -842,10 +934,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -856,12 +951,23 @@ class TestRunFeedbackLoop:
 
         log_df = pd.read_csv(os.path.join(output_dir, "feedback_loop_log.csv"))
         expected_cols = [
-            "idx", "sim_time", "latitude", "longitude",
-            "selected_rat", "pred_latency", "pred_pdr",
-            "actual_latency", "actual_pdr",
-            "sim_latency", "delivered", "packet_size",
-            "corrected_pdr", "dtmc_state", "dtmc_size",
-            "confidence", "queue_depth",
+            "idx",
+            "sim_time",
+            "latitude",
+            "longitude",
+            "selected_rat",
+            "pred_latency",
+            "pred_pdr",
+            "actual_latency",
+            "actual_pdr",
+            "sim_latency",
+            "delivered",
+            "packet_size",
+            "corrected_pdr",
+            "dtmc_state",
+            "dtmc_size",
+            "confidence",
+            "queue_depth",
         ]
         for col in expected_cols:
             assert col in log_df.columns, f"Missing column: {col}"
@@ -876,10 +982,13 @@ class TestRunFeedbackLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("scripts.feedback_loop.QueueSimulator", return_value=mock_qsim), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_feedback_loop(
                 input_csv=super_merged_csv,
@@ -900,6 +1009,7 @@ class TestRunFeedbackLoop:
 # ---------------------------------------------------------------------------
 # Tests for RAT_STR mapping
 # ---------------------------------------------------------------------------
+
 
 class TestRATStrMapping:
     """Tests for the RAT_STR constant."""
@@ -931,12 +1041,14 @@ class TestRATStrMapping:
 # Tests for _perturb_state
 # ---------------------------------------------------------------------------
 
+
 class TestPerturbState:
     """Tests for _perturb_state helper."""
 
     def test_returns_network_state(self, sample_state):
         """Should return a NetworkState object."""
         from scripts.feedback_loop import _perturb_state
+
         rng = np.random.RandomState(42)
         result = _perturb_state(sample_state, rng)
         assert isinstance(result, NetworkState)
@@ -944,6 +1056,7 @@ class TestPerturbState:
     def test_perturbed_differs_from_original(self, sample_state):
         """Perturbed state should differ from original."""
         from scripts.feedback_loop import _perturb_state
+
         rng = np.random.RandomState(42)
         result = _perturb_state(sample_state, rng)
         # At least one field should differ
@@ -956,6 +1069,7 @@ class TestPerturbState:
     def test_deterministic_with_seed(self, sample_state):
         """Same RNG seed should produce same perturbation."""
         from scripts.feedback_loop import _perturb_state
+
         r1 = _perturb_state(sample_state, np.random.RandomState(42))
         r2 = _perturb_state(sample_state, np.random.RandomState(42))
         assert r1.dsrc_latency_ms == r2.dsrc_latency_ms
@@ -964,6 +1078,7 @@ class TestPerturbState:
     def test_pdr_clamped_to_zero_one(self, sample_state):
         """Perturbed PDR should always be in [0, 1]."""
         from scripts.feedback_loop import _perturb_state
+
         for seed in range(50):
             result = _perturb_state(sample_state, np.random.RandomState(seed))
             for pdr in [result.dsrc_pdr, result.pc5_pdr, result.fiveg_pdr]:
@@ -973,15 +1088,21 @@ class TestPerturbState:
     def test_latency_stays_positive(self, sample_state):
         """Perturbed latency should always be positive."""
         from scripts.feedback_loop import _perturb_state
+
         for seed in range(50):
             result = _perturb_state(sample_state, np.random.RandomState(seed))
-            for lat in [result.dsrc_latency_ms, result.pc5_latency_ms, result.fiveg_latency_ms]:
+            for lat in [
+                result.dsrc_latency_ms,
+                result.pc5_latency_ms,
+                result.fiveg_latency_ms,
+            ]:
                 if lat is not None:
                     assert lat > 0, f"Latency should be positive, got {lat}"
 
     def test_none_fields_stay_none(self, partial_state):
         """Fields that are None in original should stay None."""
         from scripts.feedback_loop import _perturb_state
+
         result = _perturb_state(partial_state, np.random.RandomState(42))
         assert result.dsrc_latency_ms is None
         assert result.fiveg_latency_ms is None
@@ -990,6 +1111,7 @@ class TestPerturbState:
     def test_coordinates_unchanged(self, sample_state):
         """GPS coordinates should not be perturbed."""
         from scripts.feedback_loop import _perturb_state
+
         result = _perturb_state(sample_state, np.random.RandomState(42))
         assert result.latitude == sample_state.latitude
         assert result.longitude == sample_state.longitude
@@ -999,15 +1121,23 @@ class TestPerturbState:
 # Tests for _simulate_tx_with_contention
 # ---------------------------------------------------------------------------
 
+
 class TestSimulateTxWithContention:
     """Tests for _simulate_tx_with_contention (RB-based)."""
 
     def test_returns_three_values(self):
         """Should return (bool, float, float)."""
         from scripts.feedback_loop import _simulate_tx_with_contention
+
         random.seed(42)
         delivered, latency, pdr = _simulate_tx_with_contention(
-            RATType.PC5, 1000, 0.95, 1000, 0.8, 5, 0.5,
+            RATType.PC5,
+            1000,
+            0.95,
+            1000,
+            0.8,
+            5,
+            0.5,
         )
         assert isinstance(delivered, bool)
         assert isinstance(latency, float)
@@ -1016,6 +1146,7 @@ class TestSimulateTxWithContention:
     def test_single_vehicle_matches_base(self):
         """With 1 vehicle, should behave like _simulate_tx (no contention effect)."""
         from scripts.feedback_loop import _simulate_tx, _simulate_tx_with_contention
+
         random.seed(42)
         r1 = _simulate_tx(RATType.PC5, 1000, 0.95, 1000, 0.8)
         random.seed(42)
@@ -1026,34 +1157,50 @@ class TestSimulateTxWithContention:
     def test_more_vehicles_higher_latency(self):
         """More vehicles should increase latency."""
         from scripts.feedback_loop import _simulate_tx_with_contention
+
         random.seed(42)
-        _, lat_2, _ = _simulate_tx_with_contention(RATType.DSRC, 1000, 0.99, 1000, 0.8, 2, 0.1)
+        _, lat_2, _ = _simulate_tx_with_contention(
+            RATType.DSRC, 1000, 0.99, 1000, 0.8, 2, 0.1
+        )
         random.seed(42)
-        _, lat_10, _ = _simulate_tx_with_contention(RATType.DSRC, 1000, 0.99, 1000, 0.8, 10, 0.5)
+        _, lat_10, _ = _simulate_tx_with_contention(
+            RATType.DSRC, 1000, 0.99, 1000, 0.8, 10, 0.5
+        )
         assert lat_10 > lat_2
 
     def test_more_vehicles_lower_pdr(self):
         """More vehicles should reduce corrected PDR on DSRC."""
         from scripts.feedback_loop import _simulate_tx_with_contention
+
         random.seed(42)
-        _, _, pdr_2 = _simulate_tx_with_contention(RATType.DSRC, 1000, 0.99, 1000, 0.8, 2, 0.1)
+        _, _, pdr_2 = _simulate_tx_with_contention(
+            RATType.DSRC, 1000, 0.99, 1000, 0.8, 2, 0.1
+        )
         random.seed(42)
-        _, _, pdr_10 = _simulate_tx_with_contention(RATType.DSRC, 1000, 0.99, 1000, 0.8, 10, 0.5)
+        _, _, pdr_10 = _simulate_tx_with_contention(
+            RATType.DSRC, 1000, 0.99, 1000, 0.8, 10, 0.5
+        )
         assert pdr_10 < pdr_2
 
     def test_5g_pdr_unchanged_with_contention(self):
         """5G PDR should not change with more vehicles (scheduled access)."""
         from scripts.feedback_loop import _simulate_tx_with_contention
+
         random.seed(42)
-        _, _, pdr_1 = _simulate_tx_with_contention(RATType.FiveG, 1000, 0.99, 1000, 0.8, 1, 0.0)
+        _, _, pdr_1 = _simulate_tx_with_contention(
+            RATType.FiveG, 1000, 0.99, 1000, 0.8, 1, 0.0
+        )
         random.seed(42)
-        _, _, pdr_20 = _simulate_tx_with_contention(RATType.FiveG, 1000, 0.99, 1000, 0.8, 20, 0.001)
+        _, _, pdr_20 = _simulate_tx_with_contention(
+            RATType.FiveG, 1000, 0.99, 1000, 0.8, 20, 0.001
+        )
         assert pdr_1 == pytest.approx(pdr_20, abs=1e-6)
 
 
 # ---------------------------------------------------------------------------
 # Tests for run_multi_vehicle_loop (integration, heavily mocked)
 # ---------------------------------------------------------------------------
+
 
 class TestRunMultiVehicleLoop:
     """Integration tests for run_multi_vehicle_loop."""
@@ -1130,7 +1277,8 @@ class TestRunMultiVehicleLoop:
         mock_dtmc.current_size = 1024
         mock_dtmc.get_window_pdr.return_value = 0.97
         mock_dtmc.get_statistics.return_value = {
-            "mean_state": 0.5, "stay_count": 10,
+            "mean_state": 0.5,
+            "stay_count": 10,
         }
         mock_dtmc.history = [(0, 0, 0.97, "stay"), (1, 1, 0.99, "increase")]
         mock_dtmc.size_levels = np.array([512, 1024, 2048, 4096])
@@ -1154,10 +1302,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1180,10 +1334,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1196,7 +1356,9 @@ class TestRunMultiVehicleLoop:
         assert os.path.exists(os.path.join(output_dir, "feedback_multi_log.csv"))
         assert os.path.exists(os.path.join(output_dir, "feedback_multi_summary.csv"))
         assert os.path.exists(os.path.join(output_dir, "feedback_multi_contention.csv"))
-        assert os.path.exists(os.path.join(output_dir, "feedback_multi_per_vehicle.csv"))
+        assert os.path.exists(
+            os.path.join(output_dir, "feedback_multi_per_vehicle.csv")
+        )
 
     def test_creates_dtmc_transitions_csv(self, super_merged_csv, tmp_path):
         """Should create feedback_multi_dtmc_transitions.csv with vehicle_id column."""
@@ -1206,10 +1368,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1220,9 +1388,19 @@ class TestRunMultiVehicleLoop:
             )
 
         dtmc_path = os.path.join(output_dir, "feedback_multi_dtmc_transitions.csv")
-        assert os.path.exists(dtmc_path), "feedback_multi_dtmc_transitions.csv should be created"
+        assert os.path.exists(
+            dtmc_path
+        ), "feedback_multi_dtmc_transitions.csv should be created"
         dtmc_df = pd.read_csv(dtmc_path)
-        expected_cols = ["vehicle_id", "rat", "step", "state", "packet_size", "pdr", "action"]
+        expected_cols = [
+            "vehicle_id",
+            "rat",
+            "step",
+            "state",
+            "packet_size",
+            "pdr",
+            "action",
+        ]
         for col in expected_cols:
             assert col in dtmc_df.columns, f"Missing column: {col}"
         # 3 vehicles x 3 RATs x 2 transitions = 18 rows
@@ -1236,10 +1414,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1267,10 +1451,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1295,10 +1485,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1318,10 +1514,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1350,10 +1552,16 @@ class TestRunMultiVehicleLoop:
             output_dir = str(tmp_path / f"output_{run_idx}")
             model_dir = str(tmp_path / f"models_{run_idx}")
 
-            with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-                 patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-                 patch("config.OUTPUT_DIR", output_dir), \
-                 patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+            with patch(
+                "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+            ), patch(
+                "scripts.feedback_loop.QueueSimulator",
+                side_effect=lambda **kw: self._make_mock_qsim(),
+            ), patch(
+                "config.OUTPUT_DIR", output_dir
+            ), patch(
+                "scripts.feedback_loop.MODEL_DIR", model_dir
+            ):
 
                 s = run_multi_vehicle_loop(
                     input_csv=super_merged_csv,
@@ -1373,6 +1581,7 @@ class TestRunMultiVehicleLoop:
 
         mock_api = self._make_mock_api()
         call_count = {"n": 0}
+
         def side_effect_select_rat(state, queue_ctx=None):
             call_count["n"] += 1
             # Make every 3rd call UNAVAILABLE
@@ -1398,10 +1607,16 @@ class TestRunMultiVehicleLoop:
         output_dir = str(tmp_path / "output")
         model_dir = str(tmp_path / "models")
 
-        with patch("scripts.feedback_loop.RATSelectionAPI", return_value=mock_api), \
-             patch("scripts.feedback_loop.QueueSimulator", side_effect=lambda **kw: self._make_mock_qsim()), \
-             patch("config.OUTPUT_DIR", output_dir), \
-             patch("scripts.feedback_loop.MODEL_DIR", model_dir):
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
 
             summary = run_multi_vehicle_loop(
                 input_csv=super_merged_csv,
@@ -1413,3 +1628,112 @@ class TestRunMultiVehicleLoop:
 
         # 25 rows * 3 vehicles = 75 calls, every 3rd skipped = 50 processed
         assert summary["total_packets"] == 50
+
+    def test_phase25_incremental_offload_below_unity_utilization(
+        self, super_merged_csv, tmp_path
+    ):
+        """Phase 2.5 should trigger when contention degrades PDR < 0.99 (even if u < 1.0)
+        and offload incrementally rather than dumping all vehicles to 5G at once."""
+        from scripts.feedback_loop import run_multi_vehicle_loop
+
+        mock_api = self._make_mock_api()
+        reselect_calls = []
+
+        def side_effect_select(
+            state, queue_ctx=None, contention_context=None, tx_interval_ms=None
+        ):
+            if contention_context is not None:
+                reselect_calls.append(dict(contention_context))
+                return RATDecision(
+                    selected_rat=RATType.FiveG,
+                    confidence=0.9,
+                    predicted_latency_ms=15.0,
+                    predicted_pdr=0.995,
+                    all_predictions={RATType.FiveG: (15.0, 0.995)},
+                    model_type="lstm",
+                )
+            # Pass 1: put all 18 vehicles on PC5 (18 * 1024 / 21000 = 0.878 < 1.0,
+            # but SB-SPS collision > 1% so effective PDR < 0.99)
+            return RATDecision(
+                selected_rat=RATType.PC5,
+                confidence=0.9,
+                predicted_latency_ms=8.0,
+                predicted_pdr=0.995,
+                all_predictions={RATType.PC5: (8.0, 0.995)},
+                model_type="lstm",
+            )
+
+        mock_api.select_rat.side_effect = side_effect_select
+        output_dir = str(tmp_path / "output")
+        model_dir = str(tmp_path / "models")
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: self._make_mock_qsim(),
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+
+            run_multi_vehicle_loop(
+                input_csv=super_merged_csv,
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                num_vehicles=18,
+                enable_contention=True,
+                enable_dtmc=False,
+            )
+
+        # Phase 2.5 must have triggered despite u = 0.878 < 1.0
+        assert len(reselect_calls) > 0
+        # Incremental offloading: PC5 should retain some vehicles once load drops
+        # below contention threshold (NOT all 18 dumped to 5G!)
+        ct_df = pd.read_csv(
+            os.path.join(output_dir, "feedback_multi_no_dtmc_contention.csv")
+        )
+        assert (
+            ct_df["n_pc5"] > 0
+        ).all(), "Incremental offload should keep uncontended vehicles on PC5"
+        assert (ct_df["n_5g"] > 0).all(), "Excess vehicles should offload to 5G"
+
+    def test_stateful_sps_allocation_in_simulate_tx(self):
+        """_simulate_tx_with_contention should honor stateful ChannelAllocation collisions on PC5."""
+        from scripts.feedback_loop import _simulate_tx_with_contention
+        from queuesim.phy_layer import ChannelAllocation
+
+        random.seed(42)
+        collided_alloc = ChannelAllocation(
+            0, transmitted=False, collision=True, deferred=False, reselected=True
+        )
+        delivered, lat_coll, _ = _simulate_tx_with_contention(
+            RATType.PC5,
+            1024,
+            1.0,
+            1024,
+            1.0,
+            10,
+            0.5,
+            sps_allocation=collided_alloc,
+        )
+        assert delivered is False
+
+        random.seed(42)
+        clean_alloc = ChannelAllocation(
+            0, transmitted=True, collision=False, deferred=False, reselected=False
+        )
+        delivered_ok, lat_clean, _ = _simulate_tx_with_contention(
+            RATType.PC5,
+            1024,
+            1.0,
+            1024,
+            1.0,
+            10,
+            0.5,
+            sps_allocation=clean_alloc,
+        )
+        assert delivered_ok is True
+        assert lat_coll > lat_clean

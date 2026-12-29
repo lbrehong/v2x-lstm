@@ -9,6 +9,7 @@ Architecture:
     - RAT Selection (This Project): Decides WHICH network to use (strategic layer)
     - Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
+
 import os
 from typing import Optional, Dict, Tuple, List
 import numpy as np
@@ -16,17 +17,29 @@ import pandas as pd
 from keras.models import load_model
 
 from api_types import (
-    RATType, NetworkState, QueueContext, RATDecision,
-    PacketSizeDecision, TransmissionOutcome,
+    RATType,
+    NetworkState,
+    QueueContext,
+    RATDecision,
+    PacketSizeDecision,
+    TransmissionOutcome,
 )
 from config import (
-    MODEL_DIR, OUTPUT_DIR, TIMESTEPS, TARGET_COLS,
-    PDR_RELIABILITY_THRESHOLD, PDR_AVAILABILITY_THRESHOLD, LATENCY_TIE_MARGIN_MS,
+    MODEL_DIR,
+    OUTPUT_DIR,
+    TIMESTEPS,
+    TARGET_COLS,
+    PDR_RELIABILITY_THRESHOLD,
+    PDR_AVAILABILITY_THRESHOLD,
+    LATENCY_TIE_MARGIN_MS,
     PACKET_SIZE_BOUNDS,
-    create_gps_scaler, create_latency_scaler,
-    create_sinr_5g_scaler, create_rsrp_5g_scaler, create_rsrp_dsrc_scaler,
+    create_gps_scaler,
+    create_latency_scaler,
+    create_sinr_5g_scaler,
+    create_rsrp_5g_scaler,
+    create_rsrp_dsrc_scaler,
 )
-from queuesim.phy_layer import compute_contention_pdr
+from queuesim.phy_layer import compute_contention_pdr, compute_contention_latency
 from utils import get_latest_model
 from learning.model import rmse
 from learning.data_preprocessing import preprocess_lstm_input
@@ -64,8 +77,7 @@ class RATSelectionAPI:
         self.gps_scaler = create_gps_scaler()
         self.latency_scaler = create_latency_scaler()  # global fallback
         self.latency_scalers = {
-            rat: create_latency_scaler(rat)
-            for rat in ("5g", "pc5", "dsrc")
+            rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")
         }
         self.sinr_5g_scaler = create_sinr_5g_scaler()
         self.rsrp_5g_scaler = create_rsrp_5g_scaler()
@@ -126,7 +138,9 @@ class RATSelectionAPI:
             latency_norm = lat_scaler.transform([[latency]])[0][0]
             sinr_norm = self.sinr_5g_scaler.transform([[sinr]])[0][0]
             rsrp_norm = self.rsrp_5g_scaler.transform([[rsrp]])[0][0]
-            return np.array([lat_lon[0], lat_lon[1], latency_norm, sinr_norm, rsrp_norm, pdr])
+            return np.array(
+                [lat_lon[0], lat_lon[1], latency_norm, sinr_norm, rsrp_norm, pdr]
+            )
 
         elif rat == "pc5":
             # Features: lat, lon, latency, pdr
@@ -144,7 +158,9 @@ class RATSelectionAPI:
             latency_norm = lat_scaler.transform([[latency]])[0][0]
             rsrp_1_norm = self.rsrp_dsrc_scaler.transform([[rsrp_1]])[0][0]
             rsrp_2_norm = self.rsrp_dsrc_scaler.transform([[rsrp_2]])[0][0]
-            return np.array([lat_lon[0], lat_lon[1], rsrp_1_norm, rsrp_2_norm, latency_norm, pdr])
+            return np.array(
+                [lat_lon[0], lat_lon[1], rsrp_1_norm, rsrp_2_norm, latency_norm, pdr]
+            )
 
         else:
             raise ValueError(f"Unknown RAT: {rat}")
@@ -196,7 +212,11 @@ class RATSelectionAPI:
         """
         predictions = {}
 
-        for rat_str, rat_enum in [("dsrc", RATType.DSRC), ("pc5", RATType.PC5), ("5g", RATType.FiveG)]:
+        for rat_str, rat_enum in [
+            ("dsrc", RATType.DSRC),
+            ("pc5", RATType.PC5),
+            ("5g", RATType.FiveG),
+        ]:
             if rat_str not in self.models:
                 continue
 
@@ -221,7 +241,7 @@ class RATSelectionAPI:
         self,
         selected_rat: RATType,
         all_predictions: Dict[RATType, Tuple[float, float]],
-        state: NetworkState
+        state: NetworkState,
     ) -> float:
         """
         Compute confidence score for RAT selection.
@@ -250,7 +270,8 @@ class RATSelectionAPI:
 
         # Latency-based confidence (0.3 weight)
         other_latencies = [
-            lat for rat, (lat, pdr) in all_predictions.items()
+            lat
+            for rat, (lat, pdr) in all_predictions.items()
             if rat != selected_rat and pdr >= self.pdr_threshold
         ]
         if other_latencies:
@@ -262,9 +283,17 @@ class RATSelectionAPI:
 
         # Data availability confidence (0.2 weight)
         actual_pdr = self._get_actual_pdr(state, selected_rat)
-        availability_confidence = 1.0 if actual_pdr is not None and actual_pdr > self.pdr_availability else 0.5
+        availability_confidence = (
+            1.0
+            if actual_pdr is not None and actual_pdr > self.pdr_availability
+            else 0.5
+        )
 
-        return 0.5 * pdr_confidence + 0.3 * latency_confidence + 0.2 * availability_confidence
+        return (
+            0.5 * pdr_confidence
+            + 0.3 * latency_confidence
+            + 0.2 * availability_confidence
+        )
 
     def _get_actual_pdr(self, state: NetworkState, rat: RATType) -> Optional[float]:
         """Get actual PDR from network state for a specific RAT."""
@@ -277,9 +306,7 @@ class RATSelectionAPI:
         return None
 
     def _recommend_packet_size(
-        self,
-        selected_rat: RATType,
-        predicted_pdr: float
+        self, selected_rat: RATType, predicted_pdr: float
     ) -> Optional[int]:
         """
         Recommend maximum packet size based on RAT and predicted PDR.
@@ -318,13 +345,14 @@ class RATSelectionAPI:
         state: NetworkState,
         queue_context: Optional[QueueContext] = None,
         contention_context: Optional[Dict[RATType, Tuple[int, float]]] = None,
+        tx_interval_ms: Optional[int] = None,
     ) -> RATDecision:
         """
         Select optimal RAT based on state and optional queue context.
 
         Implements a reliability-first, latency-optimized selection algorithm:
         1. Get predictions for all RATs
-        2. Apply contention correction if context provided
+        2. Apply contention correction (PDR & latency) if context provided
         3. Filter by PDR reliability threshold
         4. Select lowest latency among qualified RATs
         5. Apply queue-aware adjustments if context provided
@@ -333,7 +361,8 @@ class RATSelectionAPI:
             state: Current network state with measurements
             queue_context: Optional queue state for queue-aware selection
             contention_context: Optional dict mapping RATType to
-                (n_vehicles, utilization) for contention-adjusted PDR filtering
+                (n_vehicles, utilization) for contention-adjusted filtering
+            tx_interval_ms: Optional TX interval override in ms
 
         Returns:
             RATDecision with selected RAT and predictions
@@ -341,22 +370,38 @@ class RATSelectionAPI:
         # Get predictions for all RATs
         all_predictions = self.get_predictions(state)
 
-        # Build options list: (rat_enum, pred_latency, effective_pdr, actual_pdr)
-        # effective_pdr = contention-corrected if context provided, else raw pred_pdr
+        # Build options list: (rat_enum, effective_latency, effective_pdr, actual_pdr)
+        # effective_* = contention-corrected if context provided, else raw predictions
         options = []
-        for rat_str, rat_enum in [("dsrc", RATType.DSRC), ("pc5", RATType.PC5), ("5g", RATType.FiveG)]:
+        for rat_str, rat_enum in [
+            ("dsrc", RATType.DSRC),
+            ("pc5", RATType.PC5),
+            ("5g", RATType.FiveG),
+        ]:
             if rat_enum in all_predictions:
                 pred_lat, pred_pdr = all_predictions[rat_enum]
                 actual_pdr = self._get_actual_pdr(state, rat_enum)
 
+                effective_lat = pred_lat
                 effective_pdr = pred_pdr
                 if contention_context and rat_enum in contention_context:
                     n_veh, util = contention_context[rat_enum]
                     effective_pdr = compute_contention_pdr(
-                        pred_pdr, util, rat_enum, n_veh,
+                        pred_pdr,
+                        util,
+                        rat_enum,
+                        n_veh,
+                        tx_interval_ms=tx_interval_ms,
+                    )
+                    effective_lat = compute_contention_latency(
+                        pred_lat,
+                        util,
+                        n_veh,
+                        rat_enum,
+                        tx_interval_ms=tx_interval_ms,
                     )
 
-                options.append((rat_enum, pred_lat, effective_pdr, actual_pdr))
+                options.append((rat_enum, effective_lat, effective_pdr, actual_pdr))
 
         if not options:
             return RATDecision(
@@ -387,27 +432,41 @@ class RATSelectionAPI:
             # the simulation is a model warm-up artifact, not a real signal.
             if contention_context:
                 fiveg_opt = next(
-                    (opt for opt in options if opt[0] == RATType.FiveG), None,
+                    (opt for opt in options if opt[0] == RATType.FiveG),
+                    None,
                 )
                 if fiveg_opt:
                     selected_rat = RATType.FiveG
                 else:
                     # No 5G model loaded — fall through to generic fallback
-                    keep = [opt for opt in options
-                            if opt[3] is not None and opt[3] >= self.pdr_availability]
-                    selected_rat = max(keep, key=lambda x: x[2])[0] if keep else RATType.UNAVAILABLE
+                    keep = [
+                        opt
+                        for opt in options
+                        if opt[3] is not None and opt[3] >= self.pdr_availability
+                    ]
+                    selected_rat = (
+                        max(keep, key=lambda x: x[2])[0]
+                        if keep
+                        else RATType.UNAVAILABLE
+                    )
             else:
                 # Original fallback (no contention context — single vehicle)
-                keep = [opt for opt in options
-                        if opt[3] is not None and opt[3] >= self.pdr_availability]
+                keep = [
+                    opt
+                    for opt in options
+                    if opt[3] is not None and opt[3] >= self.pdr_availability
+                ]
                 if keep:
                     best = max(keep, key=lambda x: x[2])
                     selected_rat = best[0]
                 elif options:
                     fiveg_opt = next(
-                        (opt for opt in options if opt[0] == RATType.FiveG), None,
+                        (opt for opt in options if opt[0] == RATType.FiveG),
+                        None,
                     )
-                    if fiveg_opt and (fiveg_opt[3] is None or fiveg_opt[3] >= self.pdr_availability):
+                    if fiveg_opt and (
+                        fiveg_opt[3] is None or fiveg_opt[3] >= self.pdr_availability
+                    ):
                         selected_rat = RATType.FiveG
                     else:
                         selected_rat = RATType.UNAVAILABLE
@@ -420,8 +479,11 @@ class RATSelectionAPI:
             selected_rat = valid_options[0][0]
 
             # Gather all options within margin of the best, then apply priority
-            tied = [opt for opt in valid_options
-                    if abs(opt[1] - best_latency) < self.latency_margin]
+            tied = [
+                opt
+                for opt in valid_options
+                if abs(opt[1] - best_latency) < self.latency_margin
+            ]
             priority = {RATType.FiveG: 0, RATType.PC5: 1, RATType.DSRC: 2}
             selected_rat = min(tied, key=lambda opt: priority.get(opt[0], 99))[0]
 
@@ -555,7 +617,9 @@ class RATSelectionAPI:
         """Trigger model retraining with buffered outcomes."""
         # Group outcomes by RAT
         outcomes_by_rat: Dict[str, List[TransmissionOutcome]] = {
-            "dsrc": [], "pc5": [], "5g": []
+            "dsrc": [],
+            "pc5": [],
+            "5g": [],
         }
         for outcome in self.outcome_buffer:
             rat_str = outcome.rat_used.value
@@ -575,7 +639,7 @@ class RATSelectionAPI:
         self,
         pdr_reliability: Optional[float] = None,
         pdr_availability: Optional[float] = None,
-        latency_tie_margin_ms: Optional[float] = None
+        latency_tie_margin_ms: Optional[float] = None,
     ) -> None:
         """
         Update selection thresholds dynamically.
@@ -622,8 +686,7 @@ class JointController:
         self.queue_sim = queue_sim
 
     def process_transmission(
-        self,
-        state: NetworkState
+        self, state: NetworkState
     ) -> Tuple[RATDecision, Optional[PacketSizeDecision]]:
         """
         Main entry point for joint RAT/packet size decisions.

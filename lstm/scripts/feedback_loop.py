@@ -23,8 +23,10 @@ Usage:
         --seed 42 \
         --num_vehicles 20
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
@@ -37,21 +39,34 @@ import numpy as np
 import pandas as pd
 
 from api_types import (
-    RATType, NetworkState, TransmissionOutcome,
-    RATDecision, PacketSizeDecision,
+    RATType,
+    NetworkState,
+    TransmissionOutcome,
+    RATDecision,
+    PacketSizeDecision,
 )
 import config
 from config import (
-    TIMESTEPS, MODEL_DIR, PDR_CORRECTION_EXPONENT,
-    create_latency_scaler, TX_INTERVAL_MS,
+    TIMESTEPS,
+    MODEL_DIR,
+    PDR_CORRECTION_EXPONENT,
+    create_latency_scaler,
+    TX_INTERVAL_MS,
 )
 from utils import row_to_network_state, ensure_dir_exists
 from selection.api import RATSelectionAPI
 from queuesim.queue_simulator import QueueSimulator
 from queuesim.dtmc_sizer import correct_pdr_for_packet_size
 from queuesim.phy_layer import (
-    calculate_tx_time_ms, get_base_latency_ms,
-    compute_channel_utilization, compute_contention_pdr, compute_contention_latency,
+    ChannelAllocation,
+    SBSPSResourcePool,
+    calculate_tx_time_ms,
+    get_base_latency_ms,
+    get_phy_config,
+    compute_channel_utilization,
+    compute_contention_pdr,
+    compute_contention_latency,
+    _pc5_slot_geometry,
 )
 
 
@@ -92,7 +107,10 @@ def _simulate_tx(
 ) -> Tuple[bool, float, float]:
     """Simulate a single transmission.  Returns (delivered, latency_ms, corrected_pdr)."""
     corrected_pdr = correct_pdr_for_packet_size(
-        predicted_pdr, base_packet_size, packet_size, correction_exponent,
+        predicted_pdr,
+        base_packet_size,
+        packet_size,
+        correction_exponent,
     )
     delivered = random.random() < corrected_pdr
 
@@ -123,7 +141,8 @@ SIGNAL_NOISE_STD = {
 
 
 def _perturb_state(
-    state: NetworkState, rng: np.random.RandomState,
+    state: NetworkState,
+    rng: np.random.RandomState,
 ) -> NetworkState:
     """Return a copy of *state* with per-vehicle signal noise added."""
     d = state.to_dict()
@@ -159,21 +178,39 @@ def _simulate_tx_with_contention(
     correction_exponent: float,
     n_vehicles_on_rat: int,
     utilization: float,
+    tx_interval_ms: Optional[int] = None,
+    sps_allocation: Optional[ChannelAllocation] = None,
 ) -> Tuple[bool, float, float]:
-    """Simulate TX with RB-based contention effects.
+    """Simulate TX with PHY/MAC contention effects.
+
+    When ``sps_allocation`` is supplied for PC5, delivery incorporates the
+    stateful 3GPP Mode 4 SB-SPS collision outcome and latency reflects actual
+    reselection/collision events, while ``contended_pdr`` still reports the
+    analytical expected PDR for logging.
 
     Returns (delivered, latency_ms, contended_pdr).
     """
     # 1. Packet-size correction (same as _simulate_tx)
     corrected_pdr = correct_pdr_for_packet_size(
-        predicted_pdr, base_packet_size, packet_size, correction_exponent,
+        predicted_pdr,
+        base_packet_size,
+        packet_size,
+        correction_exponent,
     )
 
-    # 2. RB-based contention PDR
+    # 2. Analytical contention PDR (used for logging and stateless DSRC/5G TX)
     contended_pdr = compute_contention_pdr(
-        corrected_pdr, utilization, rat, n_vehicles_on_rat,
+        corrected_pdr,
+        utilization,
+        rat,
+        n_vehicles_on_rat,
+        tx_interval_ms=tx_interval_ms,
+        packet_size_bytes=packet_size,
     )
-    delivered = random.random() < contended_pdr
+    if rat == RATType.PC5 and sps_allocation is not None:
+        delivered = (random.random() < corrected_pdr) and (not sps_allocation.collision)
+    else:
+        delivered = random.random() < contended_pdr
 
     # 3. Base latency with jitter (same as _simulate_tx)
     tx_time = calculate_tx_time_ms(packet_size, rat)
@@ -187,16 +224,50 @@ def _simulate_tx_with_contention(
     size_factor = packet_size / base_packet_size
     base_latency = (base_lat + tx_time) * jitter * (0.95 + 0.1 * size_factor)
 
-    # 4. RB-based contention latency
-    latency = compute_contention_latency(
-        base_latency, utilization, n_vehicles_on_rat, rat,
-    )
+    # 4. Contention latency
+    if rat == RATType.PC5 and sps_allocation is not None and n_vehicles_on_rat > 1:
+        pc5_cfg = get_phy_config(RATType.PC5)
+        rri_ms = (
+            tx_interval_ms
+            if tx_interval_ms is not None
+            else config.get_tx_interval_ms(RATType.PC5)
+        )
+        t1_ms = float(pc5_cfg.get("sps_t1_ms", 4.0))
+        subframe_ms = float(pc5_cfg.get("subframe_duration_ms", 1.0))
+        _, _, subframes_per_pkt, _, _ = _pc5_slot_geometry(
+            pc5_cfg,
+            rri_ms,
+            packet_size_bytes=packet_size,
+            utilization=utilization,
+            n_vehicles=n_vehicles_on_rat,
+        )
+        reselect_delay = (0.5 * (t1_ms + rri_ms)) if sps_allocation.reselected else 0.0
+        multi_sf_delay = (subframes_per_pkt - 1) * subframe_ms
+        collision_delay = (0.25 * (t1_ms + rri_ms)) if sps_allocation.collision else 0.0
+        overload_delay = max(0.0, utilization - 1.0) * rri_ms * 0.5
+        latency = (
+            base_latency
+            + reselect_delay
+            + multi_sf_delay
+            + collision_delay
+            + overload_delay
+        )
+    else:
+        latency = compute_contention_latency(
+            base_latency,
+            utilization,
+            n_vehicles_on_rat,
+            rat,
+            tx_interval_ms=tx_interval_ms,
+            packet_size_bytes=packet_size,
+        )
     return delivered, latency, contended_pdr
 
 
 # ---------------------------------------------------------------------------
 # Retraining logic
 # ---------------------------------------------------------------------------
+
 
 def _retrain_model(
     api: RATSelectionAPI,
@@ -223,6 +294,7 @@ def _retrain_model(
     if not getattr(model.optimizer, "clipnorm", None):
         from keras.optimizers import Adam
         from learning.model import rmse
+
         lr = float(model.optimizer.learning_rate)
         model.compile(
             optimizer=Adam(learning_rate=lr, clipnorm=1.0),
@@ -244,8 +316,11 @@ def _retrain_model(
     lr_before = float(model.optimizer.learning_rate)
     t0 = time.time()
     history = model.fit(
-        x_buffer, y_dict,
-        epochs=1, batch_size=32, verbose=1,
+        x_buffer,
+        y_dict,
+        epochs=1,
+        batch_size=32,
+        verbose=1,
         validation_split=0.15,
     )
     train_time_s = time.time() - t0
@@ -274,42 +349,46 @@ def _retrain_model(
     # Denormalize latency predictions and targets using per-RAT scaler
     lat_scaler = latency_scaler if latency_scaler is not None else api.latency_scaler
     pred_latency_ms = lat_scaler.inverse_transform(
-        np.clip(pred_latency_norm, 0.0, 1.0).reshape(-1, 1)).flatten()
-    actual_latency_ms = lat_scaler.inverse_transform(
-        y_latency.reshape(-1, 1)).flatten()
+        np.clip(pred_latency_norm, 0.0, 1.0).reshape(-1, 1)
+    ).flatten()
+    actual_latency_ms = lat_scaler.inverse_transform(y_latency.reshape(-1, 1)).flatten()
     latency_mae_ms = float(np.mean(np.abs(pred_latency_ms - actual_latency_ms)))
     pdr_mae = float(np.mean(np.abs(pred_pdr - y_pdr)))
 
-    retrain_log.append({
-        "cycle": cycle,
-        "rat": rat_str,
-        "n_samples": len(x_buffer),
-        "train_time_s": round(train_time_s, 4),
-        "learning_rate": lr_before,
-        "rolled_back": rolled_back,
-        # Before-retrain metrics
-        "loss_before": eval_before[0],
-        "latency_loss_before": eval_before[1],
-        "pdr_loss_before": eval_before[2],
-        "latency_rmse_before": eval_before[3],
-        "pdr_rmse_before": eval_before[4],
-        # After-retrain training metrics
-        "loss_after": h["loss"][0],
-        "latency_loss_after": h["latency_ms_loss"][0],
-        "pdr_loss_after": h["pdr_loss"][0],
-        "latency_rmse_after": h["latency_ms_rmse"][0],
-        "pdr_rmse_after": h["pdr_rmse"][0],
-        # After-retrain validation metrics
-        "val_loss": h.get("val_loss", [None])[0],
-        "val_latency_loss": h.get("val_latency_ms_loss", [None])[0],
-        "val_pdr_loss": h.get("val_pdr_loss", [None])[0],
-        "val_latency_rmse": h.get("val_latency_ms_rmse", [None])[0],
-        "val_pdr_rmse": h.get("val_pdr_rmse", [None])[0],
-        # Prediction accuracy (real units)
-        "latency_mae_ms": round(latency_mae_ms, 4),
-        "pdr_mae": round(pdr_mae, 6),
-    })
-    status = "ROLLED BACK" if rolled_back else f"loss {loss_before:.5f} -> {loss_after:.5f}"
+    retrain_log.append(
+        {
+            "cycle": cycle,
+            "rat": rat_str,
+            "n_samples": len(x_buffer),
+            "train_time_s": round(train_time_s, 4),
+            "learning_rate": lr_before,
+            "rolled_back": rolled_back,
+            # Before-retrain metrics
+            "loss_before": eval_before[0],
+            "latency_loss_before": eval_before[1],
+            "pdr_loss_before": eval_before[2],
+            "latency_rmse_before": eval_before[3],
+            "pdr_rmse_before": eval_before[4],
+            # After-retrain training metrics
+            "loss_after": h["loss"][0],
+            "latency_loss_after": h["latency_ms_loss"][0],
+            "pdr_loss_after": h["pdr_loss"][0],
+            "latency_rmse_after": h["latency_ms_rmse"][0],
+            "pdr_rmse_after": h["pdr_rmse"][0],
+            # After-retrain validation metrics
+            "val_loss": h.get("val_loss", [None])[0],
+            "val_latency_loss": h.get("val_latency_ms_loss", [None])[0],
+            "val_pdr_loss": h.get("val_pdr_loss", [None])[0],
+            "val_latency_rmse": h.get("val_latency_ms_rmse", [None])[0],
+            "val_pdr_rmse": h.get("val_pdr_rmse", [None])[0],
+            # Prediction accuracy (real units)
+            "latency_mae_ms": round(latency_mae_ms, 4),
+            "pdr_mae": round(pdr_mae, 6),
+        }
+    )
+    status = (
+        "ROLLED BACK" if rolled_back else f"loss {loss_before:.5f} -> {loss_after:.5f}"
+    )
     print(
         f"  Retrained {api.model_type}_{rat_str}: "
         f"{status}  "
@@ -322,6 +401,7 @@ def _retrain_model(
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
+
 
 def run_feedback_loop(
     input_csv: str,
@@ -355,13 +435,13 @@ def run_feedback_loop(
         correction_exponent=correction_exponent,
         enable_dtmc=enable_dtmc,
     )
-    latency_scalers = {
-        rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")
-    }
+    latency_scalers = {rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")}
 
     # Per-RAT retraining buffers:  list of (sequence, y_latency_norm, y_pdr)
     buffers: Dict[str, List[Tuple[np.ndarray, float, float]]] = {
-        "dsrc": [], "pc5": [], "5g": [],
+        "dsrc": [],
+        "pc5": [],
+        "5g": [],
     }
     retrain_count: Dict[str, int] = {"dsrc": 0, "pc5": 0, "5g": 0}
 
@@ -384,14 +464,24 @@ def run_feedback_loop(
         repeat_factor = 1.0
 
     total_tx_steps = int(len(df) * repeat_factor)
-    tx_label = f"{sim_tx_interval_ms}ms (override)" if sim_tx_interval_ms else "per-RAT defaults"
+    tx_label = (
+        f"{sim_tx_interval_ms}ms (override)"
+        if sim_tx_interval_ms
+        else "per-RAT defaults"
+    )
     if repeat_factor != 1.0:
-        print(f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
-              f"effective TX steps: ~{total_tx_steps}")
+        print(
+            f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
+            f"effective TX steps: ~{total_tx_steps}"
+        )
         if repeat_factor > 20:
-            print(f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow")
+            print(
+                f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow"
+            )
 
-    print(f"\nStarting feedback loop ({len(df)} data points, retrain every {retrain_interval})\n")
+    print(
+        f"\nStarting feedback loop ({len(df)} data points, retrain every {retrain_interval})\n"
+    )
 
     accumulator = 0.0
     tx_step = 0
@@ -435,8 +525,11 @@ def run_feedback_loop(
             # 4. Simulate transmission (use actual PDR from dataset as ceiling)
             actual_pdr_val = _actual_pdr(state, selected_rat) or decision.predicted_pdr
             delivered, sim_latency, corrected_pdr = _simulate_tx(
-                selected_rat, packet_size, actual_pdr_val,
-                base_packet_size, correction_exponent,
+                selected_rat,
+                packet_size,
+                actual_pdr_val,
+                base_packet_size,
+                correction_exponent,
             )
 
             # 5. Feed outcome to DTMC (updates moving window immediately)
@@ -466,7 +559,9 @@ def run_feedback_loop(
 
                     if actual_lat is not None and actual_pdr_val is not None:
                         # Normalise latency target the same way training data was prepared
-                        lat_norm = latency_scalers[rat_str].transform([[actual_lat]])[0][0]
+                        lat_norm = latency_scalers[rat_str].transform([[actual_lat]])[
+                            0
+                        ][0]
 
                         # Use ground-truth link-level PDR from the CSV as the
                         # retraining target.  The simulator applies packet-size
@@ -485,7 +580,11 @@ def run_feedback_loop(
                     y_pdr = np.array([b[2] for b in buf])
 
                     _retrain_model(
-                        api, rat_str, x_batch, y_lat, y_pdr,
+                        api,
+                        rat_str,
+                        x_batch,
+                        y_lat,
+                        y_pdr,
                         cycle=retrain_count[rat_str],
                         retrain_log=retrain_log,
                         latency_scaler=latency_scalers[rat_str],
@@ -498,25 +597,29 @@ def run_feedback_loop(
             dtmc_size = dtmc.current_size if dtmc else packet_size
 
             # 9. Row-level log
-            row_log.append({
-                "idx": idx,
-                "sim_time": round(sim_time, 4),
-                "latitude": state.latitude,
-                "longitude": state.longitude,
-                "selected_rat": selected_rat.value,
-                "pred_latency": round(decision.predicted_latency_ms, 4),
-                "pred_pdr": round(decision.predicted_pdr, 4),
-                "actual_latency": round(_actual_latency(state, selected_rat) or 0.0, 4),
-                "actual_pdr": round(_actual_pdr(state, selected_rat) or 0.0, 4),
-                "sim_latency": round(sim_latency, 4),
-                "delivered": delivered,
-                "packet_size": packet_size,
-                "corrected_pdr": round(corrected_pdr, 4),
-                "dtmc_state": dtmc_state,
-                "dtmc_size": dtmc_size,
-                "confidence": round(decision.confidence, 4),
-                "queue_depth": qsim.queue_depth,
-            })
+            row_log.append(
+                {
+                    "idx": idx,
+                    "sim_time": round(sim_time, 4),
+                    "latitude": state.latitude,
+                    "longitude": state.longitude,
+                    "selected_rat": selected_rat.value,
+                    "pred_latency": round(decision.predicted_latency_ms, 4),
+                    "pred_pdr": round(decision.predicted_pdr, 4),
+                    "actual_latency": round(
+                        _actual_latency(state, selected_rat) or 0.0, 4
+                    ),
+                    "actual_pdr": round(_actual_pdr(state, selected_rat) or 0.0, 4),
+                    "sim_latency": round(sim_latency, 4),
+                    "delivered": delivered,
+                    "packet_size": packet_size,
+                    "corrected_pdr": round(corrected_pdr, 4),
+                    "dtmc_state": dtmc_state,
+                    "dtmc_size": dtmc_size,
+                    "confidence": round(decision.confidence, 4),
+                    "queue_depth": qsim.queue_depth,
+                }
+            )
 
             # Advance simulated time
             sim_time += sim_dt
@@ -525,7 +628,8 @@ def run_feedback_loop(
         if (idx + 1) % 500 == 0:
             pdr_so_far = (
                 qsim.metrics.successful_packets / qsim.metrics.total_packets
-                if qsim.metrics.total_packets else 0
+                if qsim.metrics.total_packets
+                else 0
             )
             print(
                 f"  [row {idx+1}/{len(df)}, tx {tx_step}/{total_tx_steps}] "
@@ -569,14 +673,16 @@ def run_feedback_loop(
     dtmc_rows = []
     for rat_enum, dtmc in qsim.dtmc_sizers.items():
         for step, state, pdr, action in dtmc.history:
-            dtmc_rows.append({
-                "rat": rat_enum.value,
-                "step": step,
-                "state": state,
-                "packet_size": int(dtmc.size_levels[state]),
-                "pdr": round(pdr, 6),
-                "action": action,
-            })
+            dtmc_rows.append(
+                {
+                    "rat": rat_enum.value,
+                    "step": step,
+                    "state": state,
+                    "packet_size": int(dtmc.size_levels[state]),
+                    "pdr": round(pdr, 6),
+                    "action": action,
+                }
+            )
     if dtmc_rows:
         dtmc_path = os.path.join(config.OUTPUT_DIR, "feedback_dtmc_transitions.csv")
         pd.DataFrame(dtmc_rows).to_csv(dtmc_path, index=False)
@@ -603,8 +709,12 @@ def run_feedback_loop(
         "processed": total,
         "successful": success,
         "achieved_pdr": round(achieved_pdr, 4),
-        "mean_sim_latency": round(log_df["sim_latency"].mean(), 4) if len(log_df) else 0,
-        "mean_pred_latency": round(log_df["pred_latency"].mean(), 4) if len(log_df) else 0,
+        "mean_sim_latency": (
+            round(log_df["sim_latency"].mean(), 4) if len(log_df) else 0
+        ),
+        "mean_pred_latency": (
+            round(log_df["pred_latency"].mean(), 4) if len(log_df) else 0
+        ),
         "successful_bytes": successful_bytes,
         "throughput_bytes_per_s": round(throughput_bps, 4),
         "mean_packet_size": round(mean_pkt, 4),
@@ -626,11 +736,15 @@ def run_feedback_loop(
     print(f"  Achieved PDR:          {achieved_pdr:.4f}")
     print(f"  Mean sim latency:      {summary['mean_sim_latency']:.2f} ms")
     print(f"  Mean pred latency:     {summary['mean_pred_latency']:.2f} ms")
-    print(f"  Throughput:            {throughput_bps:.2f} bytes/s  ({successful_bytes} bytes)")
+    print(
+        f"  Throughput:            {throughput_bps:.2f} bytes/s  ({successful_bytes} bytes)"
+    )
     print(f"  Mean packet size:      {mean_pkt:.0f} bytes")
     print(f"  RAT switches:          {rat_switches}")
-    print(f"  Retrain cycles:        {sum(retrain_count.values())} "
-          f"(dsrc={retrain_count['dsrc']}, pc5={retrain_count['pc5']}, 5g={retrain_count['5g']})")
+    print(
+        f"  Retrain cycles:        {sum(retrain_count.values())} "
+        f"(dsrc={retrain_count['dsrc']}, pc5={retrain_count['pc5']}, 5g={retrain_count['5g']})"
+    )
     print(f"  RAT distribution:      {rat_dist}")
     for k, v in dtmc_stats.items():
         print(f"  {k}: {v}")
@@ -642,6 +756,7 @@ def run_feedback_loop(
 # ---------------------------------------------------------------------------
 # Multi-vehicle loop
 # ---------------------------------------------------------------------------
+
 
 def run_multi_vehicle_loop(
     input_csv: str,
@@ -697,13 +812,16 @@ def run_multi_vehicle_loop(
 
     # Shared components
     api = RATSelectionAPI(model_type=model_type)
-    latency_scalers = {
-        rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")
-    }
+    latency_scalers = {rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")}
 
     # Per-vehicle components
-    vehicle_rngs = [np.random.RandomState(seed + v if seed is not None else v)
-                    for v in range(num_vehicles)]
+    vehicle_rngs = [
+        np.random.RandomState(seed + v if seed is not None else v)
+        for v in range(num_vehicles)
+    ]
+    sps_rng = np.random.RandomState(seed + 10000 if seed is not None else 10000)
+    phase25_rng = np.random.RandomState(seed + 20000 if seed is not None else 20000)
+    pc5_sps_pool = SBSPSResourcePool()
     vehicle_qsims = [
         QueueSimulator(
             base_packet_size=base_packet_size,
@@ -714,13 +832,14 @@ def run_multi_vehicle_loop(
     ]
     # Per-vehicle history mirrors the api._history structure
     vehicle_histories: List[Dict[str, list]] = [
-        {"dsrc": [], "pc5": [], "5g": []}
-        for _ in range(num_vehicles)
+        {"dsrc": [], "pc5": [], "5g": []} for _ in range(num_vehicles)
     ]
 
     # Global per-RAT retraining buffers
     buffers: Dict[str, List[Tuple[np.ndarray, float, float]]] = {
-        "dsrc": [], "pc5": [], "5g": [],
+        "dsrc": [],
+        "pc5": [],
+        "5g": [],
     }
     retrain_count: Dict[str, int] = {"dsrc": 0, "pc5": 0, "5g": 0}
 
@@ -751,16 +870,26 @@ def run_multi_vehicle_loop(
         repeat_factor = 1.0
 
     total_tx_steps = int(len(df) * repeat_factor)
-    tx_label = f"{sim_tx_interval_ms}ms (override)" if sim_tx_interval_ms else "per-RAT defaults"
+    tx_label = (
+        f"{sim_tx_interval_ms}ms (override)"
+        if sim_tx_interval_ms
+        else "per-RAT defaults"
+    )
     if repeat_factor != 1.0:
-        print(f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
-              f"effective TX steps: ~{total_tx_steps}")
+        print(
+            f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
+            f"effective TX steps: ~{total_tx_steps}"
+        )
         if repeat_factor > 20:
-            print(f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow")
+            print(
+                f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow"
+            )
 
-    print(f"Starting multi-vehicle feedback loop "
-          f"({len(df)} time steps x {num_vehicles} vehicles, "
-          f"retrain every {retrain_interval}, TX interval: {tx_label})\n")
+    print(
+        f"Starting multi-vehicle feedback loop "
+        f"({len(df)} time steps x {num_vehicles} vehicles, "
+        f"retrain every {retrain_interval}, TX interval: {tx_label})\n"
+    )
 
     accumulator = 0.0
     tx_step = 0
@@ -812,7 +941,8 @@ def run_multi_vehicle_loop(
                 decisions[v] = decision
                 vehicle_rats[v] = decision.selected_rat
                 pkt_decisions[v] = vehicle_qsims[v].decide_packet_size(
-                    decision, vehicle_times_s[v],
+                    decision,
+                    vehicle_times_s[v],
                 )
 
             # Phase 2: Count vehicles per RAT and compute channel utilization
@@ -832,20 +962,49 @@ def run_multi_vehicle_loop(
                 pkts = packets_per_rat.get(rat_enum, [])
                 n = vehicles_per_rat.get(rat_enum, 0)
                 utilization_per_rat[rat_enum] = compute_channel_utilization(
-                    n, pkts, rat_enum, tx_interval_ms=sim_tx_interval_ms,
+                    n,
+                    pkts,
+                    rat_enum,
+                    tx_interval_ms=sim_tx_interval_ms,
                 )
 
-            # Phase 2.5: Re-select vehicles on overloaded RATs with contention context
-            overloaded_rats = {r for r, u in utilization_per_rat.items() if u > 1.0}
-            if enable_contention and overloaded_rats:
-                contention_ctx = {
-                    rat_enum: (vehicles_per_rat.get(rat_enum, 0),
-                               utilization_per_rat[rat_enum])
-                    for rat_enum in [RATType.DSRC, RATType.PC5, RATType.FiveG]
-                }
-                for v in range(num_vehicles):
-                    if vehicle_rats[v] not in overloaded_rats:
+            # Phase 2.5: Incrementally offload vehicles on contended RATs
+            # Triggers when utilization > 1.0 OR contention alone drops PDR
+            # below the reliability threshold. Updates load after each vehicle
+            # switch to prevent all-at-once herd migration to 5G.
+            def _is_rat_contended(rat_enum: RATType) -> bool:
+                n_r = vehicles_per_rat.get(rat_enum, 0)
+                u_r = utilization_per_rat.get(rat_enum, 0.0)
+                if n_r <= 1:
+                    return False
+                if u_r > 1.0:
+                    return True
+                return (
+                    compute_contention_pdr(
+                        1.0,
+                        u_r,
+                        rat_enum,
+                        n_r,
+                        tx_interval_ms=sim_tx_interval_ms,
+                    )
+                    < config.PDR_RELIABILITY_THRESHOLD
+                )
+
+            if enable_contention and any(
+                _is_rat_contended(r) for r in (RATType.DSRC, RATType.PC5, RATType.FiveG)
+            ):
+                reselect_order = phase25_rng.permutation(num_vehicles)
+                for v in reselect_order:
+                    old_rat = vehicle_rats[v]
+                    if old_rat is None or not _is_rat_contended(old_rat):
                         continue
+                    contention_ctx = {
+                        rat_enum: (
+                            vehicles_per_rat.get(rat_enum, 0),
+                            utilization_per_rat[rat_enum],
+                        )
+                        for rat_enum in [RATType.DSRC, RATType.PC5, RATType.FiveG]
+                    }
                     state_v = _perturb_state(base_state, vehicle_rngs[v])
                     # Copy history into api for re-selection. select_rat will
                     # append to api._history, but we discard those changes to
@@ -855,32 +1014,40 @@ def run_multi_vehicle_loop(
                     }
                     queue_ctx = vehicle_qsims[v].get_queue_context()
                     new_decision = api.select_rat(
-                        state_v, queue_ctx, contention_context=contention_ctx,
+                        state_v,
+                        queue_ctx,
+                        contention_context=contention_ctx,
+                        tx_interval_ms=sim_tx_interval_ms,
                     )
                     # Discard history changes from re-selection (keep Pass 1 history)
                     if new_decision.selected_rat == RATType.UNAVAILABLE:
                         continue
+                    new_rat = new_decision.selected_rat
+                    old_pkt_size = pkt_decisions[v].packet_size_bytes
                     decisions[v] = new_decision
-                    vehicle_rats[v] = new_decision.selected_rat
+                    vehicle_rats[v] = new_rat
                     pkt_decisions[v] = vehicle_qsims[v].decide_packet_size(
-                        new_decision, vehicle_times_s[v],
+                        new_decision,
+                        vehicle_times_s[v],
                     )
+                    new_pkt_size = pkt_decisions[v].packet_size_bytes
 
-                # Recompute utilization after re-selection
-                active_rats = [r for r in vehicle_rats if r is not None]
-                vehicles_per_rat = Counter(active_rats)
-                packets_per_rat = {}
-                for v in range(num_vehicles):
-                    if vehicle_rats[v] is not None and pkt_decisions[v] is not None:
-                        packets_per_rat.setdefault(vehicle_rats[v], []).append(
-                            pkt_decisions[v].packet_size_bytes,
-                        )
-                for rat_enum in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
-                    pkts = packets_per_rat.get(rat_enum, [])
-                    n = vehicles_per_rat.get(rat_enum, 0)
-                    utilization_per_rat[rat_enum] = compute_channel_utilization(
-                        n, pkts, rat_enum, tx_interval_ms=sim_tx_interval_ms,
-                    )
+                    # Update per-RAT counts and utilization incrementally
+                    if new_rat != old_rat or new_pkt_size != old_pkt_size:
+                        vehicles_per_rat[old_rat] -= 1
+                        if old_pkt_size in packets_per_rat.get(old_rat, []):
+                            packets_per_rat[old_rat].remove(old_pkt_size)
+                        vehicles_per_rat[new_rat] = vehicles_per_rat.get(new_rat, 0) + 1
+                        packets_per_rat.setdefault(new_rat, []).append(new_pkt_size)
+                        for r_upd in {old_rat, new_rat}:
+                            pkts_r = packets_per_rat.get(r_upd, [])
+                            n_r = vehicles_per_rat.get(r_upd, 0)
+                            utilization_per_rat[r_upd] = compute_channel_utilization(
+                                n_r,
+                                pkts_r,
+                                r_upd,
+                                tx_interval_ms=sim_tx_interval_ms,
+                            )
 
             # Log contention for this time step
             contention_entry = {"idx": idx, "sim_time": round(sim_time, 4)}
@@ -888,11 +1055,23 @@ def run_multi_vehicle_loop(
                 rstr = RAT_STR[rat_enum]
                 contention_entry[f"n_{rstr}"] = vehicles_per_rat.get(rat_enum, 0)
                 contention_entry[f"utilization_{rstr}"] = round(
-                    utilization_per_rat[rat_enum], 6,
+                    utilization_per_rat[rat_enum],
+                    6,
                 )
             contention_log.append(contention_entry)
 
-            # Phase 3: Simulate TX with contention
+            # Phase 3: Advance stateful PC5 SB-SPS pool & simulate TX with contention
+            pc5_demands = {
+                v: pkt_decisions[v].packet_size_bytes
+                for v in range(num_vehicles)
+                if vehicle_rats[v] == RATType.PC5 and pkt_decisions[v] is not None
+            }
+            pc5_allocations = pc5_sps_pool.step(
+                pc5_demands,
+                sps_rng,
+                tx_interval_ms=sim_tx_interval_ms,
+            )
+
             for v in range(num_vehicles):
                 if decisions[v] is None:
                     continue
@@ -906,16 +1085,28 @@ def run_multi_vehicle_loop(
                 state_v = _perturb_state(base_state, vehicle_rngs[v])
 
                 # Track switches
-                if vehicle_prev_rat[v] is not None and selected_rat != vehicle_prev_rat[v]:
+                if (
+                    vehicle_prev_rat[v] is not None
+                    and selected_rat != vehicle_prev_rat[v]
+                ):
                     vehicle_switches[v] += 1
                 vehicle_prev_rat[v] = selected_rat
 
                 # Simulate TX — use actual PDR from dataset (unperturbed) as ceiling
-                actual_pdr_val = _actual_pdr(base_state, selected_rat) or decision.predicted_pdr
+                actual_pdr_val = (
+                    _actual_pdr(base_state, selected_rat) or decision.predicted_pdr
+                )
                 utilization = utilization_per_rat[selected_rat]
                 delivered, sim_latency, contended_pdr = _simulate_tx_with_contention(
-                    selected_rat, packet_size, actual_pdr_val,
-                    base_packet_size, correction_exponent, n_on_rat, utilization,
+                    selected_rat,
+                    packet_size,
+                    actual_pdr_val,
+                    base_packet_size,
+                    correction_exponent,
+                    n_on_rat,
+                    utilization,
+                    tx_interval_ms=sim_tx_interval_ms,
+                    sps_allocation=pc5_allocations.get(v),
                 )
 
                 # Feed outcome to this vehicle's queue simulator
@@ -949,7 +1140,9 @@ def run_multi_vehicle_loop(
                         actual_pdr_val = _actual_pdr(state_v, selected_rat)
 
                         if actual_lat is not None and actual_pdr_val is not None:
-                            lat_norm = latency_scalers[rat_str].transform([[actual_lat]])[0][0]
+                            lat_norm = latency_scalers[rat_str].transform(
+                                [[actual_lat]]
+                            )[0][0]
                             # Use ground-truth link-level PDR (see single-vehicle comment)
                             buffers[rat_str].append((seq, lat_norm, actual_pdr_val))
 
@@ -958,42 +1151,55 @@ def run_multi_vehicle_loop(
                 dtmc_state = dtmc.current_state if dtmc else 0
                 dtmc_size = dtmc.current_size if dtmc else packet_size
 
-                row_log.append({
-                    "idx": idx,
-                    "vehicle_id": v,
-                    "sim_time": round(vehicle_times_s[v], 4),
-                    "latitude": state_v.latitude,
-                    "longitude": state_v.longitude,
-                    "selected_rat": selected_rat.value,
-                    "pred_latency": round(decision.predicted_latency_ms, 4),
-                    "pred_pdr": round(decision.predicted_pdr, 4),
-                    "actual_latency": round(_actual_latency(state_v, selected_rat) or 0.0, 4),
-                    "actual_pdr": round(_actual_pdr(state_v, selected_rat) or 0.0, 4),
-                    "sim_latency": round(sim_latency, 4),
-                    "delivered": delivered,
-                    "packet_size": packet_size,
-                    "corrected_pdr": round(contended_pdr, 4),
-                    "contention_n_vehicles": n_on_rat,
-                    "contention_utilization": round(utilization, 6),
-                    "dtmc_state": dtmc_state,
-                    "dtmc_size": dtmc_size,
-                    "confidence": round(decision.confidence, 4),
-                    "queue_depth": vehicle_qsims[v].queue_depth,
-                })
+                row_log.append(
+                    {
+                        "idx": idx,
+                        "vehicle_id": v,
+                        "sim_time": round(vehicle_times_s[v], 4),
+                        "latitude": state_v.latitude,
+                        "longitude": state_v.longitude,
+                        "selected_rat": selected_rat.value,
+                        "pred_latency": round(decision.predicted_latency_ms, 4),
+                        "pred_pdr": round(decision.predicted_pdr, 4),
+                        "actual_latency": round(
+                            _actual_latency(state_v, selected_rat) or 0.0, 4
+                        ),
+                        "actual_pdr": round(
+                            _actual_pdr(state_v, selected_rat) or 0.0, 4
+                        ),
+                        "sim_latency": round(sim_latency, 4),
+                        "delivered": delivered,
+                        "packet_size": packet_size,
+                        "corrected_pdr": round(contended_pdr, 4),
+                        "contention_n_vehicles": n_on_rat,
+                        "contention_utilization": round(utilization, 6),
+                        "dtmc_state": dtmc_state,
+                        "dtmc_size": dtmc_size,
+                        "confidence": round(decision.confidence, 4),
+                        "queue_depth": vehicle_qsims[v].queue_depth,
+                    }
+                )
 
             # Phase 4: Check retraining threshold (global, per RAT)
             if not enable_pqos:
                 sim_time += sim_dt
                 continue
             for rat_str_r in ("dsrc", "pc5", "5g"):
-                if len(buffers[rat_str_r]) >= retrain_interval and rat_str_r in api.models:
+                if (
+                    len(buffers[rat_str_r]) >= retrain_interval
+                    and rat_str_r in api.models
+                ):
                     retrain_count[rat_str_r] += 1
                     buf = buffers[rat_str_r]
                     x_batch = np.array([b[0] for b in buf])
                     y_lat = np.array([b[1] for b in buf])
                     y_pdr = np.array([b[2] for b in buf])
                     _retrain_model(
-                        api, rat_str_r, x_batch, y_lat, y_pdr,
+                        api,
+                        rat_str_r,
+                        x_batch,
+                        y_lat,
+                        y_pdr,
                         cycle=retrain_count[rat_str_r],
                         retrain_log=retrain_log,
                         latency_scaler=latency_scalers[rat_str_r],
@@ -1021,7 +1227,9 @@ def run_multi_vehicle_loop(
 
     # Retraining log
     if retrain_log:
-        rt_path = os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_retraining_log.csv")
+        rt_path = os.path.join(
+            config.OUTPUT_DIR, f"feedback_multi{tag}_retraining_log.csv"
+        )
         pd.DataFrame(retrain_log).to_csv(rt_path, index=False)
         print(f"Retraining log saved to {rt_path}")
 
@@ -1046,17 +1254,21 @@ def run_multi_vehicle_loop(
     for v in range(num_vehicles):
         for rat_enum, dtmc in vehicle_qsims[v].dtmc_sizers.items():
             for step, state, pdr, action in dtmc.history:
-                dtmc_rows.append({
-                    "vehicle_id": v,
-                    "rat": rat_enum.value,
-                    "step": step,
-                    "state": state,
-                    "packet_size": int(dtmc.size_levels[state]),
-                    "pdr": round(pdr, 6),
-                    "action": action,
-                })
+                dtmc_rows.append(
+                    {
+                        "vehicle_id": v,
+                        "rat": rat_enum.value,
+                        "step": step,
+                        "state": state,
+                        "packet_size": int(dtmc.size_levels[state]),
+                        "pdr": round(pdr, 6),
+                        "action": action,
+                    }
+                )
     if dtmc_rows:
-        dtmc_path = os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_dtmc_transitions.csv")
+        dtmc_path = os.path.join(
+            config.OUTPUT_DIR, f"feedback_multi{tag}_dtmc_transitions.csv"
+        )
         pd.DataFrame(dtmc_rows).to_csv(dtmc_path, index=False)
         print(f"DTMC transitions saved to {dtmc_path}")
 
@@ -1075,16 +1287,20 @@ def run_multi_vehicle_loop(
         v_df = log_df[log_df["vehicle_id"] == v] if len(log_df) else pd.DataFrame()
         v_duration = duration_s  # all vehicles share same time window
         v_throughput = vehicle_bytes[v] / v_duration
-        per_vehicle_rows.append({
-            "vehicle_id": v,
-            "total_packets": vehicle_packets[v],
-            "successful_packets": vehicle_success[v],
-            "achieved_pdr": round(vpdr, 4),
-            "mean_sim_latency": round(v_df["sim_latency"].mean(), 4) if len(v_df) else 0,
-            "rat_switches": vehicle_switches[v],
-            "successful_bytes": vehicle_bytes[v],
-            "throughput_bytes_per_s": round(v_throughput, 4),
-        })
+        per_vehicle_rows.append(
+            {
+                "vehicle_id": v,
+                "total_packets": vehicle_packets[v],
+                "successful_packets": vehicle_success[v],
+                "achieved_pdr": round(vpdr, 4),
+                "mean_sim_latency": (
+                    round(v_df["sim_latency"].mean(), 4) if len(v_df) else 0
+                ),
+                "rat_switches": vehicle_switches[v],
+                "successful_bytes": vehicle_bytes[v],
+                "throughput_bytes_per_s": round(v_throughput, 4),
+            }
+        )
 
     # DTMC stats (aggregate across all vehicles)
     dtmc_stats = {}
@@ -1109,8 +1325,12 @@ def run_multi_vehicle_loop(
         "total_packets": total_packets,
         "successful_packets": successful_packets,
         "achieved_pdr": round(achieved_pdr, 4),
-        "mean_sim_latency": round(log_df["sim_latency"].mean(), 4) if len(log_df) else 0,
-        "mean_pred_latency": round(log_df["pred_latency"].mean(), 4) if len(log_df) else 0,
+        "mean_sim_latency": (
+            round(log_df["sim_latency"].mean(), 4) if len(log_df) else 0
+        ),
+        "mean_pred_latency": (
+            round(log_df["pred_latency"].mean(), 4) if len(log_df) else 0
+        ),
         "successful_bytes": successful_bytes,
         "throughput_bytes_per_s": round(throughput_bps, 4),
         "total_rat_switches": sum(vehicle_switches),
@@ -1124,7 +1344,8 @@ def run_multi_vehicle_loop(
     # Save summary + per-vehicle detail
     pd.DataFrame([summary]).to_csv(summary_path, index=False)
     pd.DataFrame(per_vehicle_rows).to_csv(
-        os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_per_vehicle.csv"), index=False,
+        os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_per_vehicle.csv"),
+        index=False,
     )
     print(f"Summary saved to {summary_path}")
 
@@ -1136,7 +1357,9 @@ def run_multi_vehicle_loop(
     mode_parts.append("CONTENTION" if enable_contention else "NO CONTENTION")
     mode_parts.append("DTMC" if enable_dtmc else "NO DTMC")
     mode_label = " + ".join(mode_parts)
-    print(f"MULTI-VEHICLE FEEDBACK LOOP RESULTS — {mode_label} ({num_vehicles} vehicles)")
+    print(
+        f"MULTI-VEHICLE FEEDBACK LOOP RESULTS — {mode_label} ({num_vehicles} vehicles)"
+    )
     print("=" * 64)
     print(f"  CSV rows:              {len(df)}")
     print(f"  TX steps:              {tx_step}  (repeat factor: {repeat_factor:.3f})")
@@ -1144,10 +1367,14 @@ def run_multi_vehicle_loop(
     print(f"  Achieved PDR:          {achieved_pdr:.4f}")
     print(f"  Mean sim latency:      {summary['mean_sim_latency']:.2f} ms")
     print(f"  Mean pred latency:     {summary['mean_pred_latency']:.2f} ms")
-    print(f"  Throughput:            {throughput_bps:.2f} bytes/s  ({successful_bytes} bytes)")
+    print(
+        f"  Throughput:            {throughput_bps:.2f} bytes/s  ({successful_bytes} bytes)"
+    )
     print(f"  Total RAT switches:    {sum(vehicle_switches)}")
-    print(f"  Retrain cycles:        {sum(retrain_count.values())} "
-          f"(dsrc={retrain_count['dsrc']}, pc5={retrain_count['pc5']}, 5g={retrain_count['5g']})")
+    print(
+        f"  Retrain cycles:        {sum(retrain_count.values())} "
+        f"(dsrc={retrain_count['dsrc']}, pc5={retrain_count['pc5']}, 5g={retrain_count['5g']})"
+    )
     print(f"  RAT distribution:      {rat_dist}")
     for k, v in dtmc_agg.items():
         print(f"  {k}: {v}")
@@ -1216,25 +1443,50 @@ def run_multi_vehicle_loop(
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def main():
     parser = argparse.ArgumentParser(
         description="Closed-loop feedback simulation with RAT selection, DTMC, and retraining"
     )
-    parser.add_argument("--input", type=str, required=True, help="Path to super_merged CSV")
-    parser.add_argument("--model_type", type=str, default="lstm", choices=["lstm", "gru", "rnn"])
+    parser.add_argument(
+        "--input", type=str, required=True, help="Path to super_merged CSV"
+    )
+    parser.add_argument(
+        "--model_type", type=str, default="lstm", choices=["lstm", "gru", "rnn"]
+    )
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
-    parser.add_argument("--retrain_interval", type=int, default=500,
-                        help="Samples per RAT before retraining (default: 500)")
+    parser.add_argument(
+        "--retrain_interval",
+        type=int,
+        default=500,
+        help="Samples per RAT before retraining (default: 500)",
+    )
     parser.add_argument("--base_packet_size", type=int, default=1024)
-    parser.add_argument("--correction_exponent", type=float, default=PDR_CORRECTION_EXPONENT)
-    parser.add_argument("--num_vehicles", type=int, default=1,
-                        help="Number of vehicles in platoon (default: 1 = single-vehicle mode)")
-    parser.add_argument("--tx-interval", type=int, default=None,
-                        help="Override TX interval in ms for all RATs (default: per-RAT from config)")
-    parser.add_argument("--no-dtmc", action="store_true",
-                        help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)")
-    parser.add_argument("--no-pqos", action="store_true",
-                        help="Disable pQoS model inference (opportunistic baseline)")
+    parser.add_argument(
+        "--correction_exponent", type=float, default=PDR_CORRECTION_EXPONENT
+    )
+    parser.add_argument(
+        "--num_vehicles",
+        type=int,
+        default=1,
+        help="Number of vehicles in platoon (default: 1 = single-vehicle mode)",
+    )
+    parser.add_argument(
+        "--tx-interval",
+        type=int,
+        default=None,
+        help="Override TX interval in ms for all RATs (default: per-RAT from config)",
+    )
+    parser.add_argument(
+        "--no-dtmc",
+        action="store_true",
+        help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)",
+    )
+    parser.add_argument(
+        "--no-pqos",
+        action="store_true",
+        help="Disable pQoS model inference (opportunistic baseline)",
+    )
     args = parser.parse_args()
 
     if args.num_vehicles > 1:
