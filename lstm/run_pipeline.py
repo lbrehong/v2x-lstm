@@ -33,6 +33,7 @@ Usage examples:
     python -m run_pipeline --data /path/to/trimmed_logs \
                            --model lstm --skip_training
 """
+
 import sys
 import os
 import argparse
@@ -64,48 +65,98 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
 
     data = p.add_argument_group("Data sources (at least one required)")
-    data.add_argument("--raw_data", default="",
-                      help="Raw log folder (triggers trimming step)")
-    data.add_argument("--data", default="",
-                      help="Trimmed CSV folder (training + matching). "
-                           "When used with --raw_data, trimmed output is "
-                           "written here instead of into the raw folder")
-    data.add_argument("--new_data", default="",
-                      help="New data folder (incremental learning)")
-    data.add_argument("--npz", default="",
-                      help="Preprocessed NPZ archive (skips CSV processing)")
-    data.add_argument("--merged_csv", default="",
-                      help="Pre-built super_merged CSV (skips selection, goes to feedback)")
+    data.add_argument(
+        "--raw_data", default="", help="Raw log folder (triggers trimming step)"
+    )
+    data.add_argument(
+        "--data",
+        default="",
+        help="Trimmed CSV folder (training + matching). "
+        "When used with --raw_data, trimmed output is "
+        "written here instead of into the raw folder",
+    )
+    data.add_argument(
+        "--new_data", default="", help="New data folder (incremental learning)"
+    )
+    data.add_argument(
+        "--npz", default="", help="Preprocessed NPZ archive (skips CSV processing)"
+    )
+    data.add_argument(
+        "--merged_csv",
+        default="",
+        help="Pre-built super_merged CSV (skips selection, goes to feedback)",
+    )
 
     model = p.add_argument_group("Model options")
-    model.add_argument("--model", default="lstm",
-                       choices=["lstm", "gru", "rnn"],
-                       help="Model architecture (default: lstm)")
-    model.add_argument("--rats", nargs="+", default=["5g", "pc5", "dsrc"],
-                       help="RATs to train (default: 5g pc5 dsrc)")
-    model.add_argument("--load", default="none",
-                       help='Model loading: "none"=train fresh (default), '
-                            '"existing"=load latest, or path to .keras')
-    model.add_argument("--epochs", type=int, default=0,
-                       help="Training epochs (default: 100 from config)")
+    model.add_argument(
+        "--model",
+        default="lstm",
+        choices=["lstm", "gru", "rnn"],
+        help="Model architecture (default: lstm)",
+    )
+    model.add_argument(
+        "--rats",
+        nargs="+",
+        default=["5g", "pc5", "dsrc"],
+        help="RATs to train (default: 5g pc5 dsrc)",
+    )
+    model.add_argument(
+        "--load",
+        default="none",
+        help='Model loading: "none"=train fresh (default), '
+        '"existing"=load latest, or path to .keras',
+    )
+    model.add_argument(
+        "--epochs",
+        type=int,
+        default=0,
+        help="Training epochs (default: 100 from config)",
+    )
 
     fb = p.add_argument_group("Feedback loop options")
-    fb.add_argument("--num_vehicles", type=int, default=1,
-                    help="Number of vehicles (default: 1 = single-vehicle)")
-    fb.add_argument("--retrain_interval", type=int, default=500,
-                    help="Samples before retraining (default: 500)")
-    fb.add_argument("--seed", type=int, default=None,
-                    help="Random seed for reproducibility")
-    fb.add_argument("--base_packet_size", type=int, default=1024,
-                    help="Base packet size in bytes (default: 1024)")
-    fb.add_argument("--correction_exp", type=float, default=config.PDR_CORRECTION_EXPONENT,
-                    help="PDR correction exponent (default: 1.0)")
-    fb.add_argument("--tx-interval", type=int, default=None,
-                    help="Override TX interval in ms for all RATs (default: per-RAT from config)")
-    fb.add_argument("--no-dtmc", action="store_true",
-                    help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)")
-    fb.add_argument("--no-pqos", action="store_true",
-                    help="Disable pQoS model inference (opportunistic baseline)")
+    fb.add_argument(
+        "--num_vehicles",
+        type=int,
+        default=1,
+        help="Number of vehicles (default: 1 = single-vehicle)",
+    )
+    fb.add_argument(
+        "--retrain_interval",
+        type=int,
+        default=500,
+        help="Samples before retraining (default: 500)",
+    )
+    fb.add_argument(
+        "--seed", type=int, default=None, help="Random seed for reproducibility"
+    )
+    fb.add_argument(
+        "--base_packet_size",
+        type=int,
+        default=1024,
+        help="Base packet size in bytes (default: 1024)",
+    )
+    fb.add_argument(
+        "--correction_exp",
+        type=float,
+        default=config.PDR_CORRECTION_EXPONENT,
+        help="PDR correction exponent (default: 1.0)",
+    )
+    fb.add_argument(
+        "--tx-interval",
+        type=int,
+        default=None,
+        help="Override TX interval in ms for all RATs (default: per-RAT from config)",
+    )
+    fb.add_argument(
+        "--no-dtmc",
+        action="store_true",
+        help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)",
+    )
+    fb.add_argument(
+        "--no-pqos",
+        action="store_true",
+        help="Disable pQoS model inference (opportunistic baseline)",
+    )
 
     skip = p.add_argument_group("Skip stages")
     skip.add_argument("--skip_trimming", action="store_true")
@@ -130,8 +181,14 @@ def stage_trim(args) -> None:
 
     banner("Stage 1: Trimming raw logs")
 
-    from scripts.trimmers import (find_files_with_string, trim_sa, trim_pc5,
-                                   trim_dsrc, get_first_timestamp, append_files)
+    from scripts.trimmers import (
+        find_files_with_string,
+        trim_sa,
+        trim_pc5,
+        trim_dsrc,
+        get_first_timestamp,
+        append_files,
+    )
 
     RAW = args.raw_data
     # Write trimmed output to --data if provided, otherwise into --raw_data
@@ -143,8 +200,12 @@ def stage_trim(args) -> None:
         print(f"Trimmed output: {OUT}")
 
     # Raw logs are not CSVs; exclude pipeline outputs that may be in the same dir
-    files_dsrc = [f for f in find_files_with_string(RAW, "dsrc") if not f.endswith(".csv")]
-    files_pc5 = [f for f in find_files_with_string(RAW, "pc5") if not f.endswith(".csv")]
+    files_dsrc = [
+        f for f in find_files_with_string(RAW, "dsrc") if not f.endswith(".csv")
+    ]
+    files_pc5 = [
+        f for f in find_files_with_string(RAW, "pc5") if not f.endswith(".csv")
+    ]
     files_5g = [f for f in find_files_with_string(RAW, "5g") if not f.endswith(".csv")]
     print("Matching DSRC files: ", files_dsrc)
     print("Matching PC5 files: ", files_pc5)
@@ -161,8 +222,9 @@ def stage_trim(args) -> None:
         output_file_pc5 = f"trim_pc5_{i}.csv"
         output_file_dsrc = f"trim_dsrc_{i}.csv"
         print("Trimming PC5 file ", file)
-        out_pc5, pc5_data = trim_pc5(os.path.join(RAW, file),
-                                      os.path.join(OUT, output_file_pc5))
+        out_pc5, pc5_data = trim_pc5(
+            os.path.join(RAW, file), os.path.join(OUT, output_file_pc5)
+        )
         print(f"Generated {out_pc5} lines for PC5")
         combined_out_pc5 += out_pc5
 
@@ -175,9 +237,12 @@ def stage_trim(args) -> None:
             continue
 
         print("Trimming DSRC file ", log_dsrc)
-        out_dsrc = trim_dsrc(os.path.join(RAW, log_dsrc),
-                              os.path.join(OUT, output_file_dsrc),
-                              pc5_data, sa_data)
+        out_dsrc = trim_dsrc(
+            os.path.join(RAW, log_dsrc),
+            os.path.join(OUT, output_file_dsrc),
+            pc5_data,
+            sa_data,
+        )
         print(f"Generated {out_dsrc} lines for DSRC")
         combined_out_dsrc += out_dsrc
         trimmed_files_pc5.append(os.path.join(OUT, output_file_pc5))
@@ -185,11 +250,15 @@ def stage_trim(args) -> None:
 
     trimmed_files_pc5.sort(key=get_first_timestamp)
     append_files(os.path.join(OUT, "trim_pc5.csv"), trimmed_files_pc5)
-    print(f"Combined trimmed PC5 files into trim_pc5.csv. Total lines: {combined_out_pc5}")
+    print(
+        f"Combined trimmed PC5 files into trim_pc5.csv. Total lines: {combined_out_pc5}"
+    )
 
     trimmed_files_dsrc.sort(key=get_first_timestamp)
     append_files(os.path.join(OUT, "trim_dsrc.csv"), trimmed_files_dsrc)
-    print(f"Combined trimmed DSRC files into trim_dsrc.csv. Total lines: {combined_out_dsrc}")
+    print(
+        f"Combined trimmed DSRC files into trim_dsrc.csv. Total lines: {combined_out_dsrc}"
+    )
 
     # Clean up intermediate per-RSU trimmed files
     for f in trimmed_files_pc5 + trimmed_files_dsrc:
@@ -205,15 +274,13 @@ def stage_match(args) -> None:
         print("-- Skipping matching (no --data or --skip_matching)")
         return
 
-    required = ["matched_5g.csv", "matched_dsrc.csv",
-                 "matched_pc5.csv", "super.csv"]
-    all_present = all(
-        Path(args.data, f).is_file() for f in required
-    )
+    required = ["matched_5g.csv", "matched_dsrc.csv", "matched_pc5.csv", "super.csv"]
+    all_present = all(Path(args.data, f).is_file() for f in required)
 
     if not all_present:
         banner("Stage 2: Matching cross-RAT data by GPS")
         from scripts.prepare_data import match_data
+
         match_data(args.data)
     else:
         print(f"-- All matched CSVs present in {args.data}, skipping matching")
@@ -231,8 +298,13 @@ def stage_train(args) -> None:
     from learning.model import automatic_train, rmse
     from keras.models import load_model
     from config import (
-        TIMESTEPS, EPOCHS, PDR_WINDOW, FEATURES_COUNT,
-        get_tx_interval_ms, MODEL_DIR, OUTPUT_DIR,
+        TIMESTEPS,
+        EPOCHS,
+        PDR_WINDOW,
+        FEATURES_COUNT,
+        get_tx_interval_ms,
+        MODEL_DIR,
+        OUTPUT_DIR,
     )
     from utils import find_files_with_string, get_latest_model, ensure_dir_exists
 
@@ -305,26 +377,28 @@ def stage_train(args) -> None:
         if data_path and not data_npz:
             df = load_csv_data(data_path, files, PDR_WINDOW, tx_interval)
             if args.new_data and new_file:
-                df_new = load_csv_data(args.new_data, [new_file], PDR_WINDOW, tx_interval)
+                df_new = load_csv_data(
+                    args.new_data, [new_file], PDR_WINDOW, tx_interval
+                )
 
         # Prepare training data
         X_train, y_train, X_new_data, y_new_data = prepare_data(
-            df, df_new, rat, data_npz, OUTPUT_DIR)
+            df, df_new, rat, data_npz, OUTPUT_DIR
+        )
 
         # Convert targets to dictionary format for multi-output model
-        y_train_dict = {
-            "latency_ms": y_train[:, 0],
-            "pdr": y_train[:, 1]
-        }
+        y_train_dict = {"latency_ms": y_train[:, 0], "pdr": y_train[:, 1]}
 
         # Load existing model or train new one
         if do_load and model_path and os.path.exists(model_path):
             if MODEL_TYPE not in model_path:
-                raise ValueError(f"Model file '{model_path}' does not match type '{MODEL_TYPE}'")
+                raise ValueError(
+                    f"Model file '{model_path}' does not match type '{MODEL_TYPE}'"
+                )
 
             print(f"Loading existing {MODEL_TYPE} model for {rat}...")
             loaded_path = get_latest_model(MODEL_TYPE, rat)
-            model = load_model(loaded_path, custom_objects={'rmse': rmse})
+            model = load_model(loaded_path, custom_objects={"rmse": rmse})
             print(f"{MODEL_TYPE.upper()} model loaded: {loaded_path}")
         else:
             if not do_load:
@@ -333,9 +407,13 @@ def stage_train(args) -> None:
                 print(f"No existing model found, building new {MODEL_TYPE} model...")
 
             model, history = train_single_model(
-                MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, rat, epochs)
+                MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, rat, epochs
+            )
 
-            with open(os.path.join(OUTPUT_DIR, f"{MODEL_TYPE}_{rat}_training_history.json"), "w") as f:
+            with open(
+                os.path.join(OUTPUT_DIR, f"{MODEL_TYPE}_{rat}_training_history.json"),
+                "w",
+            ) as f:
                 json.dump(history.history, f)
 
         # Incremental learning
@@ -343,8 +421,17 @@ def stage_train(args) -> None:
             print("=" * 60)
             print(f"Starting automatic incremental retraining for {MODEL_TYPE}...")
             print("=" * 60)
-            automatic_train(model, X_new_data, y_new_data, 32, 500, 0.15,
-                            os.path.join(OUTPUT_DIR, f"prediction_log_{MODEL_TYPE}_{rat}.csv"), rat, MODEL_TYPE)
+            automatic_train(
+                model,
+                X_new_data,
+                y_new_data,
+                32,
+                500,
+                0.15,
+                os.path.join(OUTPUT_DIR, f"prediction_log_{MODEL_TYPE}_{rat}.csv"),
+                rat,
+                MODEL_TYPE,
+            )
         else:
             print("No new data provided. Skipping incremental retraining.")
 
@@ -359,8 +446,12 @@ def stage_selection(args) -> None:
 
     banner("Stage 4: RAT selection on matched data")
 
-    from selection.rat_selection import (merge_csvs, get_predictions,
-                                         select_best_rat, opportunistic_best_rat)
+    from selection.rat_selection import (
+        merge_csvs,
+        get_predictions,
+        select_best_rat,
+        opportunistic_best_rat,
+    )
     from learning.model import rmse
     from keras.models import load_model
     from config import RATS, MODELS
@@ -376,17 +467,15 @@ def stage_selection(args) -> None:
     print("_ Merging into the super-CSV.")
     super_df = merge_csvs(INPUT)
 
-    # Predict directly on super_merged GPS — no intermediate files
-    gps_data = super_df[["tx_latitude", "tx_longitude"]].copy()
-
+    # Predict directly on super_merged full per-RAT features — no intermediate files
     for mt in model_types:
         for rat in RATS:
             model_path = get_latest_model(mt, rat)
             if model_path is None:
                 print(f"  Warning: no {mt} model found for {rat}, skipping")
                 continue
-            model_f = load_model(model_path, custom_objects={'rmse': rmse})
-            latency, pdr = get_predictions(model_f, rat, gps_data)
+            model_f = load_model(model_path, custom_objects={"rmse": rmse})
+            latency, pdr = get_predictions(model_f, rat, super_df)
             super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
             super_df[f"pred_pdr_{rat}_{mt}"] = pdr
             print(f"  {rat}: {mt} predictions done.")
@@ -418,6 +507,7 @@ def stage_feedback(args, merged_csv: str) -> None:
     if args.num_vehicles > 1:
         banner(f"Stage 5: Multi-vehicle feedback loop ({args.num_vehicles} vehicles)")
         from scripts.feedback_loop import run_multi_vehicle_loop
+
         run_multi_vehicle_loop(
             input_csv=merged_csv,
             model_type=args.model,
@@ -433,6 +523,7 @@ def stage_feedback(args, merged_csv: str) -> None:
     else:
         banner("Stage 5: Feedback loop (single vehicle)")
         from scripts.feedback_loop import run_feedback_loop
+
         run_feedback_loop(
             input_csv=merged_csv,
             model_type=args.model,
@@ -455,7 +546,7 @@ def main(argv=None) -> None:
     # Create timestamped run directory under output/
     run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     run_name = f"run_{run_stamp}_{args.model}"
-    if not args.skip_feedback: #and args.num_vehicles > 1:
+    if not args.skip_feedback:  # and args.num_vehicles > 1:
         run_name += f"_{args.num_vehicles}v"
     run_dir = os.path.join("output", run_name)
     os.makedirs(run_dir, exist_ok=True)
