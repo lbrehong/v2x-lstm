@@ -1737,3 +1737,331 @@ class TestRunMultiVehicleLoop:
         )
         assert delivered_ok is True
         assert lat_coll > lat_clean
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for Issue #2: target leakage, single perturbation, independent noise
+# ---------------------------------------------------------------------------
+
+
+class TestFeedbackLoopCausalityAndPerturbation:
+    """Regression tests verifying causal retraining targets and consistent per-step perturbation."""
+
+    def test_perturb_state_independent_noise_across_rats(self, sample_state):
+        """Each RAT and antenna should receive an independent noise draw, not one shared scalar."""
+        from scripts.feedback_loop import _perturb_state
+
+        perturbed = _perturb_state(sample_state, np.random.RandomState(42))
+
+        d_lat_dsrc = perturbed.dsrc_latency_ms - sample_state.dsrc_latency_ms
+        d_lat_pc5 = perturbed.pc5_latency_ms - sample_state.pc5_latency_ms
+        d_lat_5g = perturbed.fiveg_latency_ms - sample_state.fiveg_latency_ms
+        assert d_lat_dsrc != pytest.approx(d_lat_pc5, abs=1e-9)
+        assert d_lat_pc5 != pytest.approx(d_lat_5g, abs=1e-9)
+
+        d_pdr_dsrc = perturbed.dsrc_pdr - sample_state.dsrc_pdr
+        d_pdr_pc5 = perturbed.pc5_pdr - sample_state.pc5_pdr
+        d_pdr_5g = perturbed.fiveg_pdr - sample_state.fiveg_pdr
+        assert d_pdr_dsrc != pytest.approx(d_pdr_pc5, abs=1e-9)
+        assert d_pdr_pc5 != pytest.approx(d_pdr_5g, abs=1e-9)
+
+        d_rsrp_5g = perturbed.fiveg_rsrp - sample_state.fiveg_rsrp
+        d_rsrp_1 = perturbed.dsrc_rsrp_1 - sample_state.dsrc_rsrp_1
+        d_rsrp_2 = perturbed.dsrc_rsrp_2 - sample_state.dsrc_rsrp_2
+        assert d_rsrp_5g != pytest.approx(d_rsrp_1, abs=1e-9)
+        assert d_rsrp_1 != pytest.approx(d_rsrp_2, abs=1e-9)
+
+    def test_single_vehicle_retraining_no_target_leakage(self, tmp_path):
+        """Single-vehicle retraining must pair [t-TIMESTEPS..t-1] with y(t), never leaking t into seq[-1]."""
+        from config import create_latency_scaler
+        from selection.api import RATSelectionAPI
+        from scripts.feedback_loop import run_feedback_loop
+
+        n_retrain = 5
+        n_rows = TIMESTEPS + n_retrain
+        idx = np.arange(n_rows, dtype=float)
+        csv_path = tmp_path / "causal_single.csv"
+        pd.DataFrame(
+            {
+                "tx_latitude": 43.558 + idx * 0.0002,
+                "tx_longitude": 1.462 + idx * 0.0003,
+                "latency_ms_5g": 50.0 + idx * 2.0,
+                "sinr": 20.0 + idx * 0.5,
+                "rsrp": -90.0 + idx * 0.5,
+                "pdr_5g": np.full(n_rows, 0.90),
+                # Distinct monotonically increasing PC5 latency & PDR per row
+                "latency_ms_pc5": 10.0 + idx * 4.0,
+                "pdr_pc5": 0.80 + idx * 0.01,
+                "rsrp_1": np.full(n_rows, -80.0),
+                "rsrp_2": np.full(n_rows, -82.0),
+                "latency_ms_dsrc": 15.0 + idx * 0.5,
+                "pdr_dsrc": np.full(n_rows, 0.85),
+            }
+        ).to_csv(csv_path, index=False)
+
+        # Build real RATSelectionAPI (real _state_to_features & _build_sequence)
+        # with lightweight mock Keras models so PC5 is deterministically selected.
+        with patch("selection.api.get_latest_model", return_value=None):
+            real_api = RATSelectionAPI(model_type="lstm")
+
+        def _make_stub_model(lat_norm, pdr_val):
+            m = Mock()
+            m.predict.side_effect = lambda seq, verbose=0: [
+                np.array([[lat_norm]], dtype=np.float32),
+                np.array([[pdr_val]], dtype=np.float32),
+            ]
+            return m
+
+        real_api.models = {
+            "dsrc": _make_stub_model(0.8, 0.90),
+            "pc5": _make_stub_model(
+                0.05, 0.995
+            ),  # Lowest latency & reliable -> selected
+            "5g": _make_stub_model(0.5, 0.995),
+        }
+
+        captured_batches = []
+
+        def fake_retrain(
+            api, rat_str, x_batch, y_lat, y_pdr, cycle, retrain_log, latency_scaler=None
+        ):
+            captured_batches.append(
+                (rat_str, x_batch.copy(), y_lat.copy(), y_pdr.copy())
+            )
+
+        output_dir = str(tmp_path / "output")
+        model_dir = str(tmp_path / "models")
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=real_api
+        ), patch(
+            "scripts.feedback_loop._retrain_model", side_effect=fake_retrain
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            run_feedback_loop(
+                input_csv=str(csv_path),
+                model_type="lstm",
+                seed=42,
+                retrain_interval=n_retrain,
+                enable_dtmc=False,
+            )
+
+        assert len(captured_batches) == 1
+        rat_str, x_batch, y_lat, y_pdr = captured_batches[0]
+        assert rat_str == "pc5"
+        assert x_batch.shape == (n_retrain, TIMESTEPS, 4)
+
+        pc5_scaler = create_latency_scaler("pc5")
+        for k in range(n_retrain):
+            t = TIMESTEPS + k
+            expected_y_lat = pc5_scaler.transform([[10.0 + t * 4.0]])[0, 0]
+            expected_y_pdr = 0.80 + t * 0.01
+            expected_prev_lat = pc5_scaler.transform([[10.0 + (t - 1) * 4.0]])[0, 0]
+            expected_prev_pdr = 0.80 + (t - 1) * 0.01
+            expected_first_lat = pc5_scaler.transform([[10.0 + (t - TIMESTEPS) * 4.0]])[
+                0, 0
+            ]
+
+            # Targets are step t
+            assert y_lat[k] == pytest.approx(expected_y_lat, abs=1e-5)
+            assert y_pdr[k] == pytest.approx(expected_y_pdr, abs=1e-5)
+
+            # Sequence ends at t-1 (strictly NOT t!) and starts at t-TIMESTEPS
+            assert x_batch[k, -1, 2] == pytest.approx(expected_prev_lat, abs=1e-5)
+            assert x_batch[k, -1, 3] == pytest.approx(expected_prev_pdr, abs=1e-5)
+            assert x_batch[k, 0, 2] == pytest.approx(expected_first_lat, abs=1e-5)
+            assert not np.isclose(x_batch[k, -1, 2], y_lat[k], atol=1e-3)
+            assert not np.isclose(x_batch[k, -1, 3], y_pdr[k], atol=1e-3)
+
+    def test_multi_vehicle_consistent_state_no_leakage_no_phase25_duplicate(
+        self, tmp_path
+    ):
+        """Multi-vehicle loop must:
+        1. Use the exact same perturbed state_v across Phase 1, Phase 2.5, and Phase 3.
+        2. Not duplicate step t in Phase 2.5's input sequence.
+        3. Pair [t-TIMESTEPS..t-1] with y(t) during retraining (no target leakage).
+        """
+        from selection.api import RATSelectionAPI
+        from scripts.feedback_loop import run_multi_vehicle_loop
+
+        num_vehicles = 10
+        n_rows = TIMESTEPS + 3
+        idx = np.arange(n_rows, dtype=float)
+        csv_path = tmp_path / "causal_multi.csv"
+        pd.DataFrame(
+            {
+                "tx_latitude": 43.558 + idx * 0.0002,
+                "tx_longitude": 1.462 + idx * 0.0003,
+                "latency_ms_5g": 45.0 + idx * 2.0,
+                "sinr": 20.0 + idx * 0.5,
+                "rsrp": -90.0 + idx * 0.5,
+                "pdr_5g": np.full(n_rows, 0.995),
+                "latency_ms_pc5": 20.0 + idx * 3.0,
+                "pdr_pc5": np.full(n_rows, 0.995),
+                "rsrp_1": np.full(n_rows, -80.0),
+                "rsrp_2": np.full(n_rows, -82.0),
+                # Distinct monotonically increasing DSRC latency so any duplicate or leakage is obvious
+                "latency_ms_dsrc": 2.0 + idx * 1.5,
+                "pdr_dsrc": np.full(n_rows, 0.995),
+            }
+        ).to_csv(csv_path, index=False)
+
+        with patch("selection.api.get_latest_model", return_value=None):
+            real_api = RATSelectionAPI(model_type="lstm")
+
+        # Track per-vehicle states across Phase 1 and Phase 2.5
+        phase1_states = []
+        phase25_states = []
+        phase25_sequences = []
+
+        orig_select_rat = real_api.select_rat
+
+        def spy_select_rat(
+            state, queue_context=None, contention_context=None, **kwargs
+        ):
+            state_snap = {
+                "ts": state.timestamp_ms,
+                "dsrc": state.dsrc_latency_ms,
+                "pc5": state.pc5_latency_ms,
+                "5g": state.fiveg_latency_ms,
+            }
+            if contention_context is not None:
+                phase25_states.append(state_snap)
+            else:
+                phase1_states.append(state_snap)
+            return orig_select_rat(
+                state,
+                queue_context=queue_context,
+                contention_context=contention_context,
+                **kwargs,
+            )
+
+        # Force Phase 1 to pick DSRC (lowest latency + reliable); with 10 vehicles
+        # at 2048 B on DSRC, utilization > 1.0 so Phase 2.5 triggers on every step.
+        in_phase25 = {"flag": False}
+
+        def _dsrc_predict(seq, verbose=0):
+            if in_phase25["flag"]:
+                phase25_sequences.append(seq.copy())
+            return [
+                np.array([[0.1]], dtype=np.float32),
+                np.array([[0.995]], dtype=np.float32),
+            ]
+
+        def _stub_predict(lat_norm, pdr_val):
+            return lambda seq, verbose=0: [
+                np.array([[lat_norm]], dtype=np.float32),
+                np.array([[pdr_val]], dtype=np.float32),
+            ]
+
+        m_dsrc = Mock()
+        m_dsrc.predict.side_effect = _dsrc_predict
+        m_pc5 = Mock()
+        m_pc5.predict.side_effect = _stub_predict(0.4, 0.995)
+        m_5g = Mock()
+        m_5g.predict.side_effect = _stub_predict(0.5, 0.995)
+        real_api.models = {"dsrc": m_dsrc, "pc5": m_pc5, "5g": m_5g}
+
+        def spy_select_rat_wrapped(
+            state, queue_context=None, contention_context=None, **kwargs
+        ):
+            in_phase25["flag"] = contention_context is not None
+            try:
+                return spy_select_rat(
+                    state,
+                    queue_context=queue_context,
+                    contention_context=contention_context,
+                    **kwargs,
+                )
+            finally:
+                in_phase25["flag"] = False
+
+        real_api.select_rat = spy_select_rat_wrapped
+
+        captured_retrains = []
+
+        def fake_retrain(
+            api, rat_str, x_batch, y_lat, y_pdr, cycle, retrain_log, latency_scaler=None
+        ):
+            captured_retrains.append(
+                (rat_str, x_batch.copy(), y_lat.copy(), y_pdr.copy())
+            )
+
+        output_dir = str(tmp_path / "output")
+        model_dir = str(tmp_path / "models")
+
+        orig_run_multi = run_multi_vehicle_loop
+        call_depth = {"n": 0}
+
+        def single_pass_guard(*args, **kwargs):
+            call_depth["n"] += 1
+            if call_depth["n"] > 1:
+                return {}
+            return orig_run_multi(*args, **kwargs)
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=real_api
+        ), patch(
+            "scripts.feedback_loop._retrain_model", side_effect=fake_retrain
+        ), patch(
+            "scripts.feedback_loop.run_multi_vehicle_loop",
+            side_effect=single_pass_guard,
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            single_pass_guard(
+                input_csv=str(csv_path),
+                model_type="lstm",
+                seed=42,
+                retrain_interval=4,
+                base_packet_size=2048,
+                num_vehicles=num_vehicles,
+                enable_contention=True,
+                enable_dtmc=False,
+                enable_pqos=True,
+            )
+
+        # 1. Phase 2.5 triggered and every state_v in Phase 2.5 matched Phase 1's state_v
+        assert (
+            len(phase25_states) > 0
+        ), "Expected Phase 2.5 to trigger with 10 vehicles @ 2048 B on DSRC"
+        phase1_by_ts = {}
+        for snap in phase1_states:
+            phase1_by_ts.setdefault(snap["ts"], []).append(snap["dsrc"])
+        for snap in phase25_states:
+            assert any(
+                np.isclose(snap["dsrc"], p1_lat, atol=1e-12)
+                for p1_lat in phase1_by_ts[snap["ts"]]
+            ), f"Phase 2.5 state {snap} did not match any Phase 1 vehicle state"
+
+        # 2. Phase 2.5 did NOT duplicate step t in the last two timesteps of seq
+        later_seqs = [s for s in phase25_sequences if not np.all(s[0, -2, :] == 0.0)]
+        assert len(later_seqs) > 0
+        for s in later_seqs:
+            assert not np.allclose(
+                s[0, -1, :], s[0, -2, :]
+            ), "Phase 2.5 duplicated current timestep t into both seq[-2] and seq[-1]"
+
+        # 3. Phase 3 row_log actual_latency matches Phase 1 perturbed state_v for every row
+        log_df = pd.read_csv(os.path.join(output_dir, "feedback_multi_no_dtmc_log.csv"))
+        assert len(log_df) == n_rows * num_vehicles
+        for _, r in log_df.iterrows():
+            step_idx = int(r["idx"])
+            v_id = int(r["vehicle_id"])
+            sel = r["selected_rat"]
+            p1_lat = phase1_states[step_idx * num_vehicles + v_id][sel]
+            assert r["actual_latency"] == pytest.approx(round(p1_lat, 4), abs=1e-4)
+
+        # 4. Retraining targets do NOT match seq[-1] (no target leakage)
+        assert len(captured_retrains) > 0
+        lat_col_by_rat = {"dsrc": 4, "pc5": 2, "5g": 2}
+        for rat_str, x_batch, y_lat, y_pdr in captured_retrains:
+            lat_col = lat_col_by_rat[rat_str]
+            assert not np.allclose(
+                x_batch[:, -1, lat_col], y_lat, atol=1e-3
+            ), f"Target leakage detected for {rat_str}: seq[-1] matches y_lat!"

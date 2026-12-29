@@ -144,28 +144,25 @@ def _perturb_state(
     state: NetworkState,
     rng: np.random.RandomState,
 ) -> NetworkState:
-    """Return a copy of *state* with per-vehicle signal noise added."""
+    """Return a copy of *state* with independent per-RAT signal noise added."""
     d = state.to_dict()
-
-    lat_noise = rng.normal(0, SIGNAL_NOISE_STD["latency"])
-    pdr_noise = rng.normal(0, SIGNAL_NOISE_STD["pdr"])
-    sinr_noise = rng.normal(0, SIGNAL_NOISE_STD["sinr"])
-    rsrp_noise = rng.normal(0, SIGNAL_NOISE_STD["rsrp"])
 
     for key in ("dsrc_latency_ms", "pc5_latency_ms", "fiveg_latency_ms"):
         if d.get(key) is not None:
-            d[key] = max(0.1, d[key] + lat_noise)
+            d[key] = max(0.1, d[key] + rng.normal(0, SIGNAL_NOISE_STD["latency"]))
 
     for key in ("dsrc_pdr", "pc5_pdr", "fiveg_pdr"):
         if d.get(key) is not None:
-            d[key] = float(np.clip(d[key] + pdr_noise, 0.0, 1.0))
+            d[key] = float(
+                np.clip(d[key] + rng.normal(0, SIGNAL_NOISE_STD["pdr"]), 0.0, 1.0)
+            )
 
     if d.get("fiveg_sinr") is not None:
-        d["fiveg_sinr"] = d["fiveg_sinr"] + sinr_noise
+        d["fiveg_sinr"] = d["fiveg_sinr"] + rng.normal(0, SIGNAL_NOISE_STD["sinr"])
 
     for key in ("fiveg_rsrp", "dsrc_rsrp_1", "dsrc_rsrp_2"):
         if d.get(key) is not None:
-            d[key] = d[key] + rsrp_noise
+            d[key] = d[key] + rng.normal(0, SIGNAL_NOISE_STD["rsrp"])
 
     return NetworkState.from_dict(d)
 
@@ -499,6 +496,14 @@ def run_feedback_loop(
             # 1. Build NetworkState
             state = row_to_network_state(row, timestamp_ms=int(sim_time * 1000))
 
+            # Snapshot strictly past history [..., t-1] BEFORE select_rat appends
+            # step t, so retraining pairs [t-TIMESTEPS..t-1] -> y(t) without leakage.
+            prev_histories = (
+                {k: list(v_list) for k, v_list in api._history.items()}
+                if enable_pqos
+                else None
+            )
+
             # 2. RAT selection (also builds internal history/sequence)
             if enable_pqos:
                 queue_ctx = qsim.get_queue_context()
@@ -549,7 +554,7 @@ def run_feedback_loop(
 
             # 6. Capture sequence + ground-truth target for retraining
             if enable_pqos:
-                history = api._history[rat_str]
+                history = prev_histories.get(rat_str, [])
                 if len(history) >= TIMESTEPS:
                     seq = np.array(history[-TIMESTEPS:])  # (TIMESTEPS, n_features)
 
@@ -917,14 +922,34 @@ def run_multi_vehicle_loop(
             ]
             vehicle_times_s = [t_ms / 1000.0 for t_ms in vehicle_times_ms]
 
+            # Perturb network state once per vehicle per TX step so Phases 1, 2.5,
+            # and 3 observe the exact same channel realization.
+            vehicle_states = [
+                _perturb_state(base_state, vehicle_rngs[v]) for v in range(num_vehicles)
+            ]
+
+            # Snapshot each vehicle's strictly past history [..., t-1] BEFORE
+            # Phase 1 appends step t:
+            # - Phase 2.5 seeds from pre-step history (avoids duplicating step t)
+            # - Phase 3 retraining pairs [t-TIMESTEPS..t-1] -> y(t) (no leakage)
+            prev_vehicle_histories = (
+                [
+                    {k: list(v_list) for k, v_list in vehicle_histories[v].items()}
+                    for v in range(num_vehicles)
+                ]
+                if enable_pqos
+                else None
+            )
+
             for v in range(num_vehicles):
-                state_v = _perturb_state(base_state, vehicle_rngs[v])
+                state_v = vehicle_states[v]
 
                 if enable_pqos:
-                    # Swap in this vehicle's history (copy lists so api doesn't
-                    # hold a reference into vehicle_histories)
+                    # Swap in this vehicle's pre-step history (copy lists so api
+                    # doesn't hold a reference into prev_vehicle_histories)
                     api._history = {
-                        k: list(v_list) for k, v_list in vehicle_histories[v].items()
+                        k: list(v_list)
+                        for k, v_list in prev_vehicle_histories[v].items()
                     }
 
                     queue_ctx = vehicle_qsims[v].get_queue_context()
@@ -1005,12 +1030,12 @@ def run_multi_vehicle_loop(
                         )
                         for rat_enum in [RATType.DSRC, RATType.PC5, RATType.FiveG]
                     }
-                    state_v = _perturb_state(base_state, vehicle_rngs[v])
-                    # Copy history into api for re-selection. select_rat will
-                    # append to api._history, but we discard those changes to
-                    # avoid double-appending (Pass 1 already appended).
+                    state_v = vehicle_states[v]
+                    # Seed api._history from pre-step history [..., t-1] so
+                    # select_rat appends step t once (not twice), then discard.
                     api._history = {
-                        k: list(v_list) for k, v_list in vehicle_histories[v].items()
+                        k: list(v_list)
+                        for k, v_list in prev_vehicle_histories[v].items()
                     }
                     queue_ctx = vehicle_qsims[v].get_queue_context()
                     new_decision = api.select_rat(
@@ -1082,7 +1107,7 @@ def run_multi_vehicle_loop(
                 pkt_decision = pkt_decisions[v]
                 packet_size = pkt_decision.packet_size_bytes
                 n_on_rat = vehicles_per_rat[selected_rat]
-                state_v = _perturb_state(base_state, vehicle_rngs[v])
+                state_v = vehicle_states[v]
 
                 # Track switches
                 if (
@@ -1131,9 +1156,9 @@ def run_multi_vehicle_loop(
                     vehicle_success[v] += 1
                     vehicle_bytes[v] += packet_size
 
-                # Build retraining sequence from this vehicle's history
+                # Build retraining sequence from this vehicle's pre-step history [..., t-1]
                 if enable_pqos:
-                    history = vehicle_histories[v].get(rat_str, [])
+                    history = prev_vehicle_histories[v].get(rat_str, [])
                     if len(history) >= TIMESTEPS:
                         seq = np.array(history[-TIMESTEPS:])
                         actual_lat = _actual_latency(state_v, selected_rat)
