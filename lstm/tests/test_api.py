@@ -33,9 +33,12 @@ from api_types import (
 from config import (
     PDR_RELIABILITY_THRESHOLD,
     PDR_AVAILABILITY_THRESHOLD,
+    OPPORTUNISTIC_PDR_THRESHOLD,
     LATENCY_TIE_MARGIN_MS,
     TIMESTEPS,
     PACKET_SIZE_BOUNDS,
+    MIN_SINR_5G,
+    MAX_SINR_5G,
 )
 
 
@@ -195,18 +198,67 @@ class TestStateToFeatures:
             api_instance._state_to_features(sample_state, "wifi")
 
     def test_state_to_features_none_values(self, api_instance):
-        """None values should be converted to 0.0."""
+        """None values should map to worst-case normalized bounds, not best-case 0 dBm / 0 ms."""
         state = NetworkState(
             timestamp_ms=1699999999000,
             latitude=43.560,
             longitude=1.467,
             # All RAT-specific values are None
         )
-        features = api_instance._state_to_features(state, "5g")
+        # 5G: [lat, lon, latency_norm, sinr_norm, rsrp_norm, pdr]
+        f5g = api_instance._state_to_features(state, "5g")
+        assert f5g[2] == pytest.approx(1.0)  # max latency
+        assert f5g[3] == pytest.approx(0.0)  # min SINR (-10 dB)
+        assert f5g[4] == pytest.approx(0.0)  # min RSRP (-127 dBm)
+        assert f5g[5] == pytest.approx(0.0)  # 0 PDR
 
-        # Latency should be normalized 0
-        # PDR should be 0
-        assert features[5] == 0.0  # PDR
+        # PC5: [lat, lon, latency_norm, pdr]
+        fpc5 = api_instance._state_to_features(state, "pc5")
+        assert fpc5[2] == pytest.approx(1.0)  # max latency
+        assert fpc5[3] == pytest.approx(0.0)  # 0 PDR
+
+        # DSRC: [lat, lon, rsrp_1_norm, rsrp_2_norm, latency_norm, pdr]
+        fdsrc = api_instance._state_to_features(state, "dsrc")
+        assert fdsrc[2] == pytest.approx(0.0)  # min RSRP (-150 dBm)
+        assert fdsrc[3] == pytest.approx(0.0)  # min RSRP (-150 dBm)
+        assert fdsrc[4] == pytest.approx(1.0)  # max latency
+        assert fdsrc[5] == pytest.approx(0.0)  # 0 PDR
+
+    def test_state_to_features_nan_values(self, api_instance):
+        """NaN values should also fall back to worst-case bounds without producing NaNs."""
+        state = NetworkState(
+            timestamp_ms=1699999999000,
+            latitude=43.560,
+            longitude=1.467,
+            fiveg_latency_ms=float("nan"),
+            fiveg_sinr=float("nan"),
+            fiveg_rsrp=float("nan"),
+            fiveg_pdr=float("nan"),
+        )
+        f5g = api_instance._state_to_features(state, "5g")
+        assert not np.any(np.isnan(f5g))
+        assert f5g[2] == pytest.approx(1.0)
+        assert f5g[3] == pytest.approx(0.0)
+        assert f5g[4] == pytest.approx(0.0)
+        assert f5g[5] == pytest.approx(0.0)
+
+    def test_state_to_features_preserves_valid_zero_values(self, api_instance):
+        """Genuine 0.0 measurements (e.g. SINR=0 dB, latency=0 ms) must not be treated as missing."""
+        state = NetworkState(
+            timestamp_ms=1699999999000,
+            latitude=43.560,
+            longitude=1.467,
+            fiveg_latency_ms=0.0,
+            fiveg_sinr=0.0,
+            fiveg_rsrp=-97.0,
+            fiveg_pdr=0.0,
+        )
+        f5g = api_instance._state_to_features(state, "5g")
+        assert f5g[2] == pytest.approx(0.0)  # genuine 0 ms latency
+        assert f5g[3] == pytest.approx(
+            (0.0 - MIN_SINR_5G) / (MAX_SINR_5G - MIN_SINR_5G), abs=1e-6
+        )
+        assert f5g[5] == pytest.approx(0.0)
 
 
 class TestSequenceBuilding:
@@ -661,6 +713,82 @@ class TestOutcomeReporting:
         # Buffer should be cleared after retrain
         assert len(api_instance.outcome_buffer) == 0
 
+    def test_retrain_models_updates_torch_weights_causally(self, api_instance):
+        """_retrain_models should run real PyTorch retraining on causal windows."""
+        from learning.model_torch import build_model_torch
+
+        model = build_model_torch("lstm", timesteps=TIMESTEPS, features=4)
+        api_instance.models["pc5"] = model
+        api_instance.min_retrain_samples = TIMESTEPS + 6
+        api_instance.retrain_interval = TIMESTEPS + 6
+
+        weights_before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+        for i in range(TIMESTEPS + 6):
+            state = NetworkState(
+                timestamp_ms=1000 + i * 50,
+                latitude=43.560,
+                longitude=1.467,
+                pc5_latency_ms=10.0 + (i % 5),
+                pc5_pdr=0.95,
+            )
+            api_instance.report_outcome(
+                TransmissionOutcome(
+                    timestamp_ms=1000 + i * 50,
+                    rat_used=RATType.PC5,
+                    packet_size_bytes=1024,
+                    actual_latency_ms=12.0,
+                    delivered=True,
+                    network_state=state,
+                )
+            )
+
+        assert len(api_instance.outcome_buffer) == 0
+        changed = any(
+            not np.allclose(weights_before[k].cpu().numpy(), v.detach().cpu().numpy())
+            for k, v in model.state_dict().items()
+        )
+        assert changed, "PyTorch model weights should have updated after retraining"
+
+    def test_retrain_models_rolls_back_on_loss_spike(self, api_instance):
+        """_retrain_models should restore weights if post-retrain loss spikes >2x."""
+        from learning.model_torch import build_model_torch
+
+        model = build_model_torch("lstm", timesteps=TIMESTEPS, features=4)
+        api_instance.models["pc5"] = model
+        api_instance.min_retrain_samples = TIMESTEPS + 4
+        api_instance.retrain_interval = TIMESTEPS + 4
+
+        weights_before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+
+        with patch(
+            "selection.api.evaluate_torch",
+            side_effect=[{"loss": 0.1}, {"loss": 0.5}],
+        ):
+            for i in range(TIMESTEPS + 4):
+                state = NetworkState(
+                    timestamp_ms=1000 + i * 50,
+                    latitude=43.560,
+                    longitude=1.467,
+                    pc5_latency_ms=10.0,
+                    pc5_pdr=0.98,
+                )
+                api_instance.report_outcome(
+                    TransmissionOutcome(
+                        timestamp_ms=1000 + i * 50,
+                        rat_used=RATType.PC5,
+                        packet_size_bytes=1024,
+                        actual_latency_ms=10.0,
+                        delivered=True,
+                        network_state=state,
+                    )
+                )
+
+        for k, v in model.state_dict().items():
+            np.testing.assert_allclose(
+                weights_before[k].cpu().numpy(), v.detach().cpu().numpy()
+            )
+
 
 class TestJointController:
     """Tests for JointController orchestration."""
@@ -753,7 +881,41 @@ class TestJointController:
         assert rat_decision is not None
         assert packet_decision is not None
         mock_queue_sim.get_queue_context.assert_called_once()
-        mock_queue_sim.decide_packet_size.assert_called_once()
+        mock_queue_sim.decide_packet_size.assert_called_once_with(
+            rat_decision, state.timestamp_ms / 1000.0
+        )
+
+    def test_joint_controller_with_real_queue_simulator_multiple_steps(
+        self, mock_rat_selector
+    ):
+        """JointController + real QueueSimulator must not raise TypeError once pdr_history is populated."""
+        from selection.api import JointController
+        from queuesim.queue_simulator import QueueSimulator
+
+        qsim = QueueSimulator(base_packet_size=1024, enable_dtmc=True)
+        controller = JointController(mock_rat_selector, qsim)
+
+        for step in range(5):
+            state = NetworkState(
+                timestamp_ms=1000 + step * 50,
+                latitude=43.560,
+                longitude=1.467,
+                pc5_latency_ms=10.0,
+                pc5_pdr=0.99,
+            )
+            rat_dec, pkt_dec = controller.process_transmission(state)
+            assert rat_dec.selected_rat == RATType.PC5
+            assert pkt_dec is not None and pkt_dec.packet_size_bytes >= 1024
+            controller.report_outcome(
+                TransmissionOutcome(
+                    timestamp_ms=state.timestamp_ms,
+                    rat_used=rat_dec.selected_rat,
+                    packet_size_bytes=pkt_dec.packet_size_bytes,
+                    actual_latency_ms=10.0,
+                    delivered=True,
+                    network_state=state,
+                )
+            )
 
     def test_report_outcome_to_both(self, mock_rat_selector, mock_queue_sim):
         """report_outcome should report to both RAT selector and queue sim."""
@@ -843,3 +1005,187 @@ class TestConfidenceComputation:
                 RATType.PC5, all_predictions, state
             )
             assert 0.0 <= confidence <= 1.0
+
+
+class TestContentionFallbackGuard:
+    """Regression tests: contention fallback must not pick unavailable or overloaded 5G."""
+
+    def _make_low_pdr_api(self):
+        with patch("selection.api.get_latest_model", return_value=None):
+            from selection.api import RATSelectionAPI
+
+            api = RATSelectionAPI(model_type="lstm")
+
+        def _stub(lat_norm, pdr_val):
+            m = Mock()
+            m.predict.return_value = [
+                np.array([[lat_norm]], dtype=np.float32),
+                np.array([[pdr_val]], dtype=np.float32),
+            ]
+            return m
+
+        api.models = {
+            "dsrc": _stub(0.2, 0.90),
+            "pc5": _stub(0.2, 0.95),
+            "5g": _stub(0.3, 0.80),
+        }
+        return api
+
+    def test_contention_fallback_skips_unavailable_5g(self):
+        """When 5G actual_pdr == 0.0 (outage), fallback must NOT blindly select 5G."""
+        api = self._make_low_pdr_api()
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=10.0,
+            dsrc_pdr=0.95,
+            dsrc_rsrp_1=-80.0,
+            dsrc_rsrp_2=-82.0,
+            pc5_latency_ms=12.0,
+            pc5_pdr=0.96,
+            fiveg_latency_ms=25.0,
+            fiveg_pdr=0.0,  # 5G total outage!
+            fiveg_sinr=-5.0,
+            fiveg_rsrp=-125.0,
+        )
+        contention_ctx = {
+            RATType.DSRC: (2, 0.2),
+            RATType.PC5: (2, 0.2),
+            RATType.FiveG: (2, 0.1),
+        }
+
+        decision = api.select_rat(state, contention_context=contention_ctx)
+        assert decision.selected_rat != RATType.FiveG
+        assert decision.selected_rat in (RATType.PC5, RATType.DSRC)
+
+    def test_contention_fallback_skips_overloaded_5g(self):
+        """When 5G utilization > 1.0 (overloaded), fallback should pick best available effective PDR."""
+        api = self._make_low_pdr_api()
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=10.0,
+            dsrc_pdr=0.95,
+            dsrc_rsrp_1=-80.0,
+            dsrc_rsrp_2=-82.0,
+            pc5_latency_ms=12.0,
+            pc5_pdr=0.96,
+            fiveg_latency_ms=25.0,
+            fiveg_pdr=0.98,
+            fiveg_sinr=20.0,
+            fiveg_rsrp=-90.0,
+        )
+        # 5G is overloaded (util=2.5 -> effective PDR = 0.80 / 2.5 = 0.32),
+        # while PC5 has low load (effective PDR ~0.95)
+        contention_ctx = {
+            RATType.DSRC: (2, 0.2),
+            RATType.PC5: (2, 0.1),
+            RATType.FiveG: (50, 2.5),
+        }
+
+        decision = api.select_rat(state, contention_context=contention_ctx)
+        assert decision.selected_rat == RATType.PC5
+
+
+class TestSelectRatOpportunistic:
+    """Tests for select_rat_opportunistic threshold, missing latency, and fallback."""
+
+    @pytest.fixture
+    def api_instance(self):
+        with patch("selection.api.get_latest_model", return_value=None):
+            from selection.api import RATSelectionAPI
+
+            return RATSelectionAPI(model_type="lstm")
+
+    def test_uses_centralized_opportunistic_threshold_by_default(self, api_instance):
+        """Default threshold comes from config.OPPORTUNISTIC_PDR_THRESHOLD (0.05)."""
+        assert api_instance.opportunistic_pdr_threshold == OPPORTUNISTIC_PDR_THRESHOLD
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=5.0,
+            dsrc_pdr=0.20,  # > 0.05 (previously rejected by hardcoded 0.5)
+            pc5_latency_ms=10.0,
+            pc5_pdr=0.0,
+            fiveg_latency_ms=20.0,
+            fiveg_pdr=0.95,
+        )
+        decision = api_instance.select_rat_opportunistic(state)
+        assert decision.selected_rat == RATType.DSRC
+
+    def test_opportunistic_threshold_configurable_for_95_and_99_runs(
+        self, api_instance
+    ):
+        """Changing opportunistic_pdr via set_thresholds controls viability cleanly."""
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=5.0,
+            dsrc_pdr=0.96,  # passes 0.95, fails 0.99
+            pc5_latency_ms=10.0,
+            pc5_pdr=0.995,  # passes both
+            fiveg_latency_ms=20.0,
+            fiveg_pdr=0.995,
+        )
+        api_instance.set_thresholds(opportunistic_pdr=0.95)
+        dec_95 = api_instance.select_rat_opportunistic(state)
+        assert dec_95.selected_rat == RATType.DSRC
+
+        api_instance._previous_rat = RATType.FiveG
+        api_instance.set_thresholds(opportunistic_pdr=0.99)
+        dec_99 = api_instance.select_rat_opportunistic(state)
+        assert dec_99.selected_rat == RATType.PC5
+
+    def test_missing_latency_does_not_win_over_finite_latency(self, api_instance):
+        """A RAT with None latency must default to inf, not 0.0 ms."""
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=None,  # missing latency
+            dsrc_pdr=0.98,
+            pc5_latency_ms=12.0,
+            pc5_pdr=0.98,
+            fiveg_latency_ms=20.0,
+            fiveg_pdr=0.98,
+        )
+        decision = api_instance.select_rat_opportunistic(state)
+        assert decision.selected_rat == RATType.PC5
+
+    def test_all_zero_pdr_returns_unavailable(self, api_instance):
+        """All-zero PDR must return UNAVAILABLE cleanly."""
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=5.0,
+            dsrc_pdr=0.0,
+            pc5_latency_ms=8.0,
+            pc5_pdr=0.0,
+            fiveg_latency_ms=15.0,
+            fiveg_pdr=0.0,
+        )
+        decision = api_instance.select_rat_opportunistic(state)
+        assert decision.selected_rat == RATType.UNAVAILABLE
+
+    def test_fallback_selects_viable_v2x_when_previous_and_5g_drop(self, api_instance):
+        """When sticky RAT drops and 5G is below threshold, pick remaining viable RAT."""
+        api_instance.set_thresholds(opportunistic_pdr=0.95)
+        api_instance._previous_rat = RATType.DSRC
+        state = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.467,
+            dsrc_latency_ms=5.0,
+            dsrc_pdr=0.50,  # dropped below 0.95
+            pc5_latency_ms=9.0,
+            pc5_pdr=0.98,  # viable
+            fiveg_latency_ms=20.0,
+            fiveg_pdr=0.80,  # also below 0.95
+        )
+        decision = api_instance.select_rat_opportunistic(state)
+        assert decision.selected_rat == RATType.PC5

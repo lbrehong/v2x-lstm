@@ -300,6 +300,27 @@ class TestOpportunisticBestRat:
 
         assert result["Best_RAT_opp"].iloc[0] == "NaN"
 
+    def test_opportunistic_respects_custom_pdr_threshold(self):
+        """opportunistic_best_rat should honor centralized / custom pdr_threshold (e.g. 0.95 vs 0.99)."""
+        from selection.rat_selection import opportunistic_best_rat
+
+        df = pd.DataFrame(
+            {
+                "latency_ms_dsrc": [5.0],
+                "pdr_dsrc": [0.96],
+                "latency_ms_pc5": [10.0],
+                "pdr_pc5": [0.995],
+                "latency_ms_5g": [20.0],
+                "pdr_5g": [0.995],
+            }
+        )
+
+        res_95 = opportunistic_best_rat(df.copy(), pdr_threshold=0.95)
+        assert res_95["Best_RAT_opp"].iloc[0] == "dsrc"
+
+        res_99 = opportunistic_best_rat(df.copy(), pdr_threshold=0.99)
+        assert res_99["Best_RAT_opp"].iloc[0] == "pc5"
+
 
 class TestGetLatencies:
     """Tests for the get_latencies helper function."""

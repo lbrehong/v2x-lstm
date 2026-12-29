@@ -177,7 +177,7 @@ Outputs `matched_5g.csv`, `matched_pc5.csv`, `matched_dsrc.csv`, and `super.csv`
 Train LSTM, GRU, and RNN models for a specific RAT:
 
 ```bash
-python -m learning.main --rat 5g --model lstm --data /path/to/training_logs --new_data /path/to/new_logs
+python -m learning.main_torch --rat 5g --model lstm --data /path/to/training_logs --new_data /path/to/new_logs
 ```
 
 #### Using Preprocessed Data
@@ -185,7 +185,7 @@ python -m learning.main --rat 5g --model lstm --data /path/to/training_logs --ne
 Skip CSV processing by loading from NPZ archive:
 
 ```bash
-python -m learning.main --rat pc5 --model gru --npz /path/to/pc5_lstm_data.npz
+python -m learning.main_torch --rat pc5 --model gru --npz /path/to/pc5_lstm_data.npz
 ```
 
 #### Training Options

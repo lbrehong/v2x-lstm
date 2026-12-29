@@ -33,8 +33,8 @@ import argparse
 import copy
 import random
 import time
-from collections import Counter
-from typing import Dict, List, Optional, Tuple
+from collections import Counter, deque
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -98,6 +98,69 @@ def _actual_pdr(state: NetworkState, rat: RATType) -> Optional[float]:
     if rat == RATType.FiveG:
         return state.fiveg_pdr
     return None
+
+
+def _provisional_packet_size(
+    qsim: QueueSimulator,
+    rat: RATType,
+    base_packet_size: int,
+    enable_dtmc: bool,
+) -> int:
+    """Read current DTMC packet size without triggering a state transition."""
+    if not enable_dtmc or rat == RATType.UNAVAILABLE:
+        return base_packet_size
+    dtmc = qsim.dtmc_sizers.get(rat)
+    return int(dtmc.current_size) if dtmc is not None else base_packet_size
+
+
+def _step_queue_backlog(
+    qsim: QueueSimulator,
+    pending_queues: Dict[RATType, deque],
+    rat: RATType,
+    packet_size: int,
+    tx_fn: Callable[[], Tuple[bool, float, float]],
+    max_retries: int = 1,
+) -> Tuple[bool, float, float, int]:
+    """Enqueue packet, execute TX callback, and maintain per-RAT retry backlog.
+
+    Returns ``(delivered, sim_latency, corrected_pdr, logged_queue_depth)``.
+    On PHY queue overflow (``enqueue()`` returns False), the packet is dropped
+    without invoking ``tx_fn``. Failed transmissions remain queued for up to
+    ``max_retries`` additional steps (raising ``queue_depth`` / ``urgency_level``)
+    before expiring so stale V2X messages cannot wedge the buffer permanently.
+    """
+    qsim.current_rat = rat
+    if not qsim.enqueue(packet_size, rat):
+        return False, 0.0, 0.0, qsim.queue_depth
+
+    q = pending_queues[rat]
+    q.append([packet_size, 0])
+    logged_depth = qsim.queue_depth
+
+    delivered, sim_latency, corrected_pdr = tx_fn()
+
+    if delivered:
+        # Dequeue the transmitted packet
+        if q:
+            sent_size, _ = q.pop()
+            qsim.dequeue(sent_size, rat)
+        # Drain up to one older backlogged packet when the channel succeeds
+        if q:
+            old_size, _ = q.popleft()
+            qsim.dequeue(old_size, rat)
+    else:
+        # Age queued packets and expire any past max_retries (bounded TTL)
+        retained = deque()
+        while q:
+            pkt_sz, retries = q.popleft()
+            retries += 1
+            if retries > max_retries:
+                qsim.dequeue(pkt_sz, rat)
+            else:
+                retained.append([pkt_sz, retries])
+        pending_queues[rat] = retained
+
+    return delivered, sim_latency, corrected_pdr, logged_depth
 
 
 def _simulate_tx(
@@ -397,9 +460,6 @@ def run_feedback_loop(
     enable_dtmc: bool = True,
     enable_pqos: bool = True,
 ):
-    if not enable_pqos:
-        enable_dtmc = False
-
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
@@ -418,6 +478,11 @@ def run_feedback_loop(
         correction_exponent=correction_exponent,
         enable_dtmc=enable_dtmc,
     )
+    pending_queues: Dict[RATType, deque] = {
+        RATType.DSRC: deque(),
+        RATType.PC5: deque(),
+        RATType.FiveG: deque(),
+    }
     latency_scalers = {rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")}
 
     # Per-RAT retraining buffers:  list of (sequence, y_latency_norm, y_pdr)
@@ -432,16 +497,18 @@ def run_feedback_loop(
     row_log: List[Dict] = []
     retrain_log: List[Dict] = []
 
-    # Simulated time (seconds, incremented by TX_INTERVAL)
+    # Simulated time (seconds, aligned with CSV base cadence when override omitted)
+    data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
     sim_time = 0.0
-    sim_dt = (sim_tx_interval_ms / 1000.0) if sim_tx_interval_ms else 0.1
+    sim_dt = (
+        sim_tx_interval_ms if sim_tx_interval_ms is not None else data_interval_ms
+    ) / 1000.0
     successful_bytes = 0
     previous_rat: Optional[RATType] = None
     rat_switches = 0
 
     # Compute repetition factor for TX rate simulation
     if sim_tx_interval_ms is not None:
-        data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
         repeat_factor = data_interval_ms / sim_tx_interval_ms
     else:
         repeat_factor = 1.0
@@ -513,14 +580,23 @@ def run_feedback_loop(
             pkt_decision = qsim.decide_packet_size(decision, sim_time)
             packet_size = pkt_decision.packet_size_bytes
 
-            # 4. Simulate transmission (use actual PDR from dataset as ceiling)
-            actual_pdr_val = _actual_pdr(state, selected_rat) or decision.predicted_pdr
-            delivered, sim_latency, corrected_pdr = _simulate_tx(
-                selected_rat,
-                packet_size,
-                actual_pdr_val,
-                base_packet_size,
-                correction_exponent,
+            # 4. Enqueue and simulate transmission (use actual PDR; preserve 0.0 outages)
+            raw_pdr = _actual_pdr(state, selected_rat)
+            actual_pdr_val = raw_pdr if raw_pdr is not None else decision.predicted_pdr
+            delivered, sim_latency, corrected_pdr, logged_queue_depth = (
+                _step_queue_backlog(
+                    qsim,
+                    pending_queues,
+                    selected_rat,
+                    packet_size,
+                    lambda: _simulate_tx(
+                        selected_rat,
+                        packet_size,
+                        actual_pdr_val,
+                        base_packet_size,
+                        correction_exponent,
+                    ),
+                )
             )
 
             # 5. Feed outcome to DTMC (updates moving window immediately)
@@ -598,9 +674,21 @@ def run_feedback_loop(
                     "pred_latency": round(decision.predicted_latency_ms, 4),
                     "pred_pdr": round(decision.predicted_pdr, 4),
                     "actual_latency": round(
-                        _actual_latency(state, selected_rat) or 0.0, 4
+                        (
+                            _actual_latency(state, selected_rat)
+                            if _actual_latency(state, selected_rat) is not None
+                            else 0.0
+                        ),
+                        4,
                     ),
-                    "actual_pdr": round(_actual_pdr(state, selected_rat) or 0.0, 4),
+                    "actual_pdr": round(
+                        (
+                            _actual_pdr(state, selected_rat)
+                            if _actual_pdr(state, selected_rat) is not None
+                            else 0.0
+                        ),
+                        4,
+                    ),
                     "sim_latency": round(sim_latency, 4),
                     "delivered": delivered,
                     "packet_size": packet_size,
@@ -608,7 +696,7 @@ def run_feedback_loop(
                     "dtmc_state": dtmc_state,
                     "dtmc_size": dtmc_size,
                     "confidence": round(decision.confidence, 4),
-                    "queue_depth": qsim.queue_depth,
+                    "queue_depth": logged_queue_depth,
                 }
             )
 
@@ -761,15 +849,17 @@ def run_multi_vehicle_loop(
     enable_contention: bool = True,
     enable_dtmc: bool = True,
     enable_pqos: bool = True,
+    run_variants: bool = True,
 ):
-    """Run multi-vehicle platoon simulation with optional contention effects.
+    """Run multi-vehicle platoon simulation with optional contention mitigation.
 
-    Each vehicle has its own feature history, DTMC sizer, and queue simulator.
-    Models and retraining buffers are shared globally.
+    Each vehicle has its own feature history, DTMC sizer, queue simulator, and
+    opportunistic sticky state. Models and retraining buffers are shared globally.
     """
     if not enable_pqos:
+        # Phase 2.5 contention mitigation requires pQoS predictions, whereas
+        # DTMC can still run as a negative control without prediction.
         enable_contention = False
-        enable_dtmc = False
 
     if seed is not None:
         random.seed(seed)
@@ -792,7 +882,7 @@ def run_multi_vehicle_loop(
         if not enable_pqos:
             labels.append("no pQoS (opportunistic)")
         if not enable_contention:
-            labels.append("no contention")
+            labels.append("no contention mitigation")
         if not enable_dtmc:
             labels.append("no DTMC")
         print("\n" + "=" * 64)
@@ -821,10 +911,16 @@ def run_multi_vehicle_loop(
         )
         for _ in range(num_vehicles)
     ]
+    vehicle_pending_queues: List[Dict[RATType, deque]] = [
+        {RATType.DSRC: deque(), RATType.PC5: deque(), RATType.FiveG: deque()}
+        for _ in range(num_vehicles)
+    ]
     # Per-vehicle history mirrors the api._history structure
     vehicle_histories: List[Dict[str, list]] = [
         {"dsrc": [], "pc5": [], "5g": []} for _ in range(num_vehicles)
     ]
+    # Per-vehicle sticky RAT for opportunistic (no-pQoS) mode
+    vehicle_opp_prev_rat: List[RATType] = [RATType.FiveG] * num_vehicles
 
     # Global per-RAT retraining buffers
     buffers: Dict[str, List[Tuple[np.ndarray, float, float]]] = {
@@ -850,12 +946,14 @@ def run_multi_vehicle_loop(
     vehicle_switches = [0] * num_vehicles
     vehicle_prev_rat: List[Optional[RATType]] = [None] * num_vehicles
 
+    data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
     sim_time = 0.0
-    sim_dt = (sim_tx_interval_ms / 1000.0) if sim_tx_interval_ms else 0.1
+    sim_dt = (
+        sim_tx_interval_ms if sim_tx_interval_ms is not None else data_interval_ms
+    ) / 1000.0
 
     # Compute repetition factor for TX rate simulation
     if sim_tx_interval_ms is not None:
-        data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
         repeat_factor = data_interval_ms / sim_tx_interval_ms
     else:
         repeat_factor = 1.0
@@ -896,9 +994,10 @@ def run_multi_vehicle_loop(
             tx_step += 1
             base_state = row_to_network_state(row, timestamp_ms=int(sim_time * 1000))
 
-            # Phase 1: All vehicles select RATs
+            # Phase 1: All vehicles select RATs (provisional sizes read without mutating DTMC)
             decisions: List[Optional[RATDecision]] = [None] * num_vehicles
             pkt_decisions: List[Optional[PacketSizeDecision]] = [None] * num_vehicles
+            provisional_sizes: List[Optional[int]] = [None] * num_vehicles
             vehicle_rats: List[Optional[RATType]] = [None] * num_vehicles
 
             # Per-vehicle TX time jitter (±1.0 ms interval) to diversify queue contexts and contention effects
@@ -944,28 +1043,32 @@ def run_multi_vehicle_loop(
                     # Save updated history back (new dict, decoupled from api)
                     vehicle_histories[v] = api._history
                 else:
+                    # Isolate per-vehicle sticky state on the shared API instance
+                    api._previous_rat = vehicle_opp_prev_rat[v]
                     decision = api.select_rat_opportunistic(state_v)
+                    vehicle_opp_prev_rat[v] = api._previous_rat
 
                 if decision.selected_rat == RATType.UNAVAILABLE:
                     continue
 
                 decisions[v] = decision
                 vehicle_rats[v] = decision.selected_rat
-                pkt_decisions[v] = vehicle_qsims[v].decide_packet_size(
-                    decision,
-                    vehicle_times_s[v],
+                provisional_sizes[v] = _provisional_packet_size(
+                    vehicle_qsims[v],
+                    decision.selected_rat,
+                    base_packet_size,
+                    enable_dtmc,
                 )
 
-            # Phase 2: Count vehicles per RAT and compute channel utilization
+            # Phase 2: Count vehicles per RAT and compute provisional channel utilization
             active_rats = [r for r in vehicle_rats if r is not None]
             vehicles_per_rat = Counter(active_rats)
 
-            # Collect packet sizes per RAT for utilization computation
             packets_per_rat: Dict[RATType, List[int]] = {}
             for v in range(num_vehicles):
-                if vehicle_rats[v] is not None and pkt_decisions[v] is not None:
+                if vehicle_rats[v] is not None and provisional_sizes[v] is not None:
                     packets_per_rat.setdefault(vehicle_rats[v], []).append(
-                        pkt_decisions[v].packet_size_bytes,
+                        provisional_sizes[v],
                     )
 
             utilization_per_rat: Dict[RATType, float] = {}
@@ -1009,13 +1112,33 @@ def run_multi_vehicle_loop(
                     old_rat = vehicle_rats[v]
                     if old_rat is None or not _is_rat_contended(old_rat):
                         continue
-                    contention_ctx = {
-                        rat_enum: (
-                            vehicles_per_rat.get(rat_enum, 0),
-                            utilization_per_rat[rat_enum],
-                        )
-                        for rat_enum in [RATType.DSRC, RATType.PC5, RATType.FiveG]
-                    }
+                    # Score current RAT at its current load and alternative RATs
+                    # at their marginal load (+1 migrating vehicle) so target
+                    # contention is not underestimated.
+                    contention_ctx = {}
+                    for rat_enum in (RATType.DSRC, RATType.PC5, RATType.FiveG):
+                        n_r = vehicles_per_rat.get(rat_enum, 0)
+                        if rat_enum == old_rat:
+                            contention_ctx[rat_enum] = (
+                                n_r,
+                                utilization_per_rat[rat_enum],
+                            )
+                        else:
+                            cand_size = _provisional_packet_size(
+                                vehicle_qsims[v],
+                                rat_enum,
+                                base_packet_size,
+                                enable_dtmc,
+                            )
+                            cand_pkts = packets_per_rat.get(rat_enum, []) + [cand_size]
+                            cand_util = compute_channel_utilization(
+                                n_r + 1,
+                                cand_pkts,
+                                rat_enum,
+                                tx_interval_ms=sim_tx_interval_ms,
+                            )
+                            contention_ctx[rat_enum] = (n_r + 1, cand_util)
+
                     state_v = vehicle_states[v]
                     # Seed api._history from pre-step history [..., t-1] so
                     # select_rat appends step t once (not twice), then discard.
@@ -1030,18 +1153,30 @@ def run_multi_vehicle_loop(
                         contention_context=contention_ctx,
                         tx_interval_ms=sim_tx_interval_ms,
                     )
-                    # Discard history changes from re-selection (keep Pass 1 history)
+                    old_pkt_size = provisional_sizes[v]
                     if new_decision.selected_rat == RATType.UNAVAILABLE:
+                        # Vacate contended RAT instead of keeping stale assignment
+                        decisions[v] = None
+                        vehicle_rats[v] = None
+                        provisional_sizes[v] = None
+                        vehicles_per_rat[old_rat] -= 1
+                        if old_pkt_size in packets_per_rat.get(old_rat, []):
+                            packets_per_rat[old_rat].remove(old_pkt_size)
+                        utilization_per_rat[old_rat] = compute_channel_utilization(
+                            vehicles_per_rat.get(old_rat, 0),
+                            packets_per_rat.get(old_rat, []),
+                            old_rat,
+                            tx_interval_ms=sim_tx_interval_ms,
+                        )
                         continue
+
                     new_rat = new_decision.selected_rat
-                    old_pkt_size = pkt_decisions[v].packet_size_bytes
+                    new_pkt_size = _provisional_packet_size(
+                        vehicle_qsims[v], new_rat, base_packet_size, enable_dtmc
+                    )
                     decisions[v] = new_decision
                     vehicle_rats[v] = new_rat
-                    pkt_decisions[v] = vehicle_qsims[v].decide_packet_size(
-                        new_decision,
-                        vehicle_times_s[v],
-                    )
-                    new_pkt_size = pkt_decisions[v].packet_size_bytes
+                    provisional_sizes[v] = new_pkt_size
 
                     # Update per-RAT counts and utilization incrementally
                     if new_rat != old_rat or new_pkt_size != old_pkt_size:
@@ -1059,6 +1194,28 @@ def run_multi_vehicle_loop(
                                 r_upd,
                                 tx_interval_ms=sim_tx_interval_ms,
                             )
+
+            # Finalize DTMC packet sizing ONCE per active vehicle after RATs settle
+            packets_per_rat = {}
+            for v in range(num_vehicles):
+                if decisions[v] is not None and vehicle_rats[v] is not None:
+                    pkt_decisions[v] = vehicle_qsims[v].decide_packet_size(
+                        decisions[v],
+                        vehicle_times_s[v],
+                    )
+                    packets_per_rat.setdefault(vehicle_rats[v], []).append(
+                        pkt_decisions[v].packet_size_bytes,
+                    )
+
+            for rat_enum in (RATType.DSRC, RATType.PC5, RATType.FiveG):
+                pkts = packets_per_rat.get(rat_enum, [])
+                n = vehicles_per_rat.get(rat_enum, 0)
+                utilization_per_rat[rat_enum] = compute_channel_utilization(
+                    n,
+                    pkts,
+                    rat_enum,
+                    tx_interval_ms=sim_tx_interval_ms,
+                )
 
             # Log contention for this time step
             contention_entry = {"idx": idx, "sim_time": round(sim_time, 4)}
@@ -1103,21 +1260,30 @@ def run_multi_vehicle_loop(
                     vehicle_switches[v] += 1
                 vehicle_prev_rat[v] = selected_rat
 
-                # Simulate TX — use actual PDR from dataset (unperturbed) as ceiling
+                # Enqueue and simulate TX — use actual PDR from dataset (preserve 0.0 outages)
+                raw_pdr = _actual_pdr(base_state, selected_rat)
                 actual_pdr_val = (
-                    _actual_pdr(base_state, selected_rat) or decision.predicted_pdr
+                    raw_pdr if raw_pdr is not None else decision.predicted_pdr
                 )
                 utilization = utilization_per_rat[selected_rat]
-                delivered, sim_latency, contended_pdr = _simulate_tx_with_contention(
-                    selected_rat,
-                    packet_size,
-                    actual_pdr_val,
-                    base_packet_size,
-                    correction_exponent,
-                    n_on_rat,
-                    utilization,
-                    tx_interval_ms=sim_tx_interval_ms,
-                    sps_allocation=pc5_allocations.get(v),
+                delivered, sim_latency, contended_pdr, logged_queue_depth = (
+                    _step_queue_backlog(
+                        vehicle_qsims[v],
+                        vehicle_pending_queues[v],
+                        selected_rat,
+                        packet_size,
+                        lambda: _simulate_tx_with_contention(
+                            selected_rat,
+                            packet_size,
+                            actual_pdr_val,
+                            base_packet_size,
+                            correction_exponent,
+                            n_on_rat,
+                            utilization,
+                            tx_interval_ms=sim_tx_interval_ms,
+                            sps_allocation=pc5_allocations.get(v),
+                        ),
+                    )
                 )
 
                 # Feed outcome to this vehicle's queue simulator
@@ -1173,10 +1339,20 @@ def run_multi_vehicle_loop(
                         "pred_latency": round(decision.predicted_latency_ms, 4),
                         "pred_pdr": round(decision.predicted_pdr, 4),
                         "actual_latency": round(
-                            _actual_latency(state_v, selected_rat) or 0.0, 4
+                            (
+                                _actual_latency(state_v, selected_rat)
+                                if _actual_latency(state_v, selected_rat) is not None
+                                else 0.0
+                            ),
+                            4,
                         ),
                         "actual_pdr": round(
-                            _actual_pdr(state_v, selected_rat) or 0.0, 4
+                            (
+                                _actual_pdr(state_v, selected_rat)
+                                if _actual_pdr(state_v, selected_rat) is not None
+                                else 0.0
+                            ),
+                            4,
                         ),
                         "sim_latency": round(sim_latency, 4),
                         "delivered": delivered,
@@ -1187,7 +1363,7 @@ def run_multi_vehicle_loop(
                         "dtmc_state": dtmc_state,
                         "dtmc_size": dtmc_size,
                         "confidence": round(decision.confidence, 4),
-                        "queue_depth": vehicle_qsims[v].queue_depth,
+                        "queue_depth": logged_queue_depth,
                     }
                 )
 
@@ -1365,7 +1541,9 @@ def run_multi_vehicle_loop(
     mode_parts = []
     if not enable_pqos:
         mode_parts.append("NO pQoS (OPPORTUNISTIC)")
-    mode_parts.append("CONTENTION" if enable_contention else "NO CONTENTION")
+    mode_parts.append(
+        "CONTENTION MITIGATION" if enable_contention else "NO CONTENTION MITIGATION"
+    )
     mode_parts.append("DTMC" if enable_dtmc else "NO DTMC")
     mode_label = " + ".join(mode_parts)
     print(
@@ -1391,61 +1569,49 @@ def run_multi_vehicle_loop(
         print(f"  {k}: {v}")
     print("=" * 64)
 
-    # Automatically run variant passes for comparison
-    if enable_contention and enable_dtmc:
-        run_multi_vehicle_loop(
-            input_csv=input_csv,
-            model_type=model_type,
-            seed=seed,
-            retrain_interval=retrain_interval,
-            base_packet_size=base_packet_size,
-            correction_exponent=correction_exponent,
-            num_vehicles=num_vehicles,
-            sim_tx_interval_ms=sim_tx_interval_ms,
-            enable_contention=False,
-            enable_dtmc=enable_dtmc,
-        )
-    if enable_dtmc:
-        run_multi_vehicle_loop(
-            input_csv=input_csv,
-            model_type=model_type,
-            seed=seed,
-            retrain_interval=retrain_interval,
-            base_packet_size=base_packet_size,
-            correction_exponent=correction_exponent,
-            num_vehicles=num_vehicles,
-            sim_tx_interval_ms=sim_tx_interval_ms,
-            enable_contention=enable_contention,
-            enable_dtmc=False,
-        )
-    if enable_contention and not enable_dtmc:
-        run_multi_vehicle_loop(
-            input_csv=input_csv,
-            model_type=model_type,
-            seed=seed,
-            retrain_interval=retrain_interval,
-            base_packet_size=base_packet_size,
-            correction_exponent=correction_exponent,
-            num_vehicles=num_vehicles,
-            sim_tx_interval_ms=sim_tx_interval_ms,
-            enable_contention=False,
-            enable_dtmc=False,
-        )
-    # 5th variant: fully opportunistic (no model, no DTMC, no contention)
-    if enable_pqos:
-        run_multi_vehicle_loop(
-            input_csv=input_csv,
-            model_type=model_type,
-            seed=seed,
-            retrain_interval=retrain_interval,
-            base_packet_size=base_packet_size,
-            correction_exponent=correction_exponent,
-            num_vehicles=num_vehicles,
-            sim_tx_interval_ms=sim_tx_interval_ms,
-            enable_contention=False,
-            enable_dtmc=False,
-            enable_pqos=False,
-        )
+    # Automatically run unique derived ablation variants (flat, no duplicate recursion).
+    # From full (C=T, D=T, P=T) this runs the 5 derived variants once each (6 total):
+    #   1. (F, T, T) _baseline                : pQoS + no contention mitigation + DTMC
+    #   2. (T, F, T) _no_dtmc                 : pQoS + contention mitigation + fixed size
+    #   3. (F, F, T) _baseline_no_dtmc        : pQoS + no contention mitigation + fixed size
+    #   4. (F, T, F) _nopqos_baseline         : no prediction + DTMC + no contention mitigation (negative control)
+    #   5. (F, F, F) _nopqos_baseline_no_dtmc : no prediction + fixed size + no contention mitigation
+    if run_variants:
+        candidate_variants: List[Tuple[bool, bool, bool]] = []
+        if enable_pqos:
+            if enable_contention and enable_dtmc:
+                candidate_variants.append((False, True, True))
+            if enable_dtmc:
+                candidate_variants.append((enable_contention, False, True))
+            if enable_contention:
+                candidate_variants.append((False, False, True))
+            # Both no-prediction baselines (with DTMC negative control and with fixed size)
+            candidate_variants.append((False, True, False))
+            candidate_variants.append((False, False, False))
+        elif enable_dtmc:
+            # Started at no-prediction + DTMC -> also run no-prediction + fixed size
+            candidate_variants.append((False, False, False))
+
+        seen = {(enable_contention, enable_dtmc, enable_pqos)}
+        for c_flag, d_flag, p_flag in candidate_variants:
+            key = (c_flag, d_flag, p_flag)
+            if key in seen:
+                continue
+            seen.add(key)
+            run_multi_vehicle_loop(
+                input_csv=input_csv,
+                model_type=model_type,
+                seed=seed,
+                retrain_interval=retrain_interval,
+                base_packet_size=base_packet_size,
+                correction_exponent=correction_exponent,
+                num_vehicles=num_vehicles,
+                sim_tx_interval_ms=sim_tx_interval_ms,
+                enable_contention=c_flag,
+                enable_dtmc=d_flag,
+                enable_pqos=p_flag,
+                run_variants=False,
+            )
 
     return summary
 

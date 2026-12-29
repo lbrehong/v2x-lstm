@@ -68,6 +68,7 @@ PDR_WINDOW = 10  # in seconds
 # =============================================================================
 PDR_RELIABILITY_THRESHOLD = 0.99  # Minimum PDR for reliable transmission
 PDR_AVAILABILITY_THRESHOLD = 0.1  # Minimum PDR to consider RAT available
+OPPORTUNISTIC_PDR_THRESHOLD = 0.05  # Minimum observed PDR for opportunistic selection
 LATENCY_TIE_MARGIN_MS = 1.0  # Latency difference to trigger tie-breaking
 
 # =============================================================================
@@ -235,7 +236,7 @@ def create_gps_scaler():
     Returns:
         Fitted MinMaxScaler for 2D GPS coordinates
     """
-    return MinMaxScaler(feature_range=(0, 1)).fit(
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit(
         [[MIN_LAT, MIN_LON], [MAX_LAT, MAX_LON]]
     )
 
@@ -259,7 +260,7 @@ def create_latency_scaler(rat: str = None):
         if rat
         else (MIN_LATENCY, MAX_LATENCY)
     )
-    return MinMaxScaler(feature_range=(0, 1)).fit([[lo], [hi]])
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit([[lo], [hi]])
 
 
 def create_pdr_scaler():
@@ -271,7 +272,7 @@ def create_pdr_scaler():
     Returns:
         Fitted MinMaxScaler for PDR values
     """
-    return MinMaxScaler(feature_range=(0, 1)).fit([[MIN_PDR], [MAX_PDR]])
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit([[MIN_PDR], [MAX_PDR]])
 
 
 def create_throughput_scaler():
@@ -281,7 +282,9 @@ def create_throughput_scaler():
     Returns:
         Fitted MinMaxScaler for throughput values (0-100 Mbps)
     """
-    return MinMaxScaler(feature_range=(0, 1)).fit([[MIN_THROUGHPUT], [MAX_THROUGHPUT]])
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit(
+        [[MIN_THROUGHPUT], [MAX_THROUGHPUT]]
+    )
 
 
 def create_sinr_5g_scaler():
@@ -293,7 +296,9 @@ def create_sinr_5g_scaler():
     Returns:
         Fitted MinMaxScaler for 5G SINR values
     """
-    return MinMaxScaler(feature_range=(0, 1)).fit([[MIN_SINR_5G], [MAX_SINR_5G]])
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit(
+        [[MIN_SINR_5G], [MAX_SINR_5G]]
+    )
 
 
 def create_rsrp_5g_scaler():
@@ -305,7 +310,9 @@ def create_rsrp_5g_scaler():
     Returns:
         Fitted MinMaxScaler for 5G RSRP values
     """
-    return MinMaxScaler(feature_range=(0, 1)).fit([[MIN_RSRP_5G], [MAX_RSRP_5G]])
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit(
+        [[MIN_RSRP_5G], [MAX_RSRP_5G]]
+    )
 
 
 def create_rsrp_dsrc_scaler():
@@ -317,7 +324,9 @@ def create_rsrp_dsrc_scaler():
     Returns:
         Fitted MinMaxScaler for DSRC RSRP values
     """
-    return MinMaxScaler(feature_range=(0, 1)).fit([[MIN_RSRP_DSRC], [MAX_RSRP_DSRC]])
+    return MinMaxScaler(feature_range=(0, 1), clip=True).fit(
+        [[MIN_RSRP_DSRC], [MAX_RSRP_DSRC]]
+    )
 
 
 def create_all_scalers(rat: str = None):

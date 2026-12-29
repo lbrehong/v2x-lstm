@@ -37,6 +37,7 @@ from config import (
     MODELS,
     PDR_RELIABILITY_THRESHOLD,
     PDR_AVAILABILITY_THRESHOLD,
+    OPPORTUNISTIC_PDR_THRESHOLD,
     LATENCY_TIE_MARGIN_MS,
     create_gps_scaler,
     create_latency_scaler,
@@ -384,7 +385,7 @@ def select_best_rat(row, model_type):
     return best_rat
 
 
-def opportunistic_best_rat(df):
+def opportunistic_best_rat(df, pdr_threshold=None):
     """
     Select RAT using opportunistic (reactive) algorithm without prediction.
 
@@ -392,43 +393,51 @@ def opportunistic_best_rat(df):
     rather than predictions. Implements a sticky policy to reduce handovers.
 
     Algorithm:
-        1. Filter RATs with PDR > 5%
+        1. Filter RATs with PDR > pdr_threshold (default: OPPORTUNISTIC_PDR_THRESHOLD)
         2. If currently on 5G and V2X options available, switch to lowest latency
         3. Otherwise, stay on current RAT if still available
-        4. Fall back to 5G if available, else mark as unavailable
+        4. Fall back to 5G if viable, else best viable RAT (or NaN if none)
 
     Args:
         df: DataFrame with actual latency and PDR columns for all RATs
+        pdr_threshold: Minimum observed PDR for viability
+            (defaults to config.OPPORTUNISTIC_PDR_THRESHOLD)
 
     Returns:
         DataFrame with 'Best_RAT_opp' column added
     """
+    threshold = OPPORTUNISTIC_PDR_THRESHOLD if pdr_threshold is None else pdr_threshold
     best_rat_list = []
     previous_rat = "5g"
     for row in df.itertuples():
         options = [
-            ("dsrc", row.latency_ms_dsrc, row.pdr_dsrc),
-            ("pc5", row.latency_ms_pc5, row.pdr_pc5),
-            ("5g", row.latency_ms_5g, row.pdr_5g),
+            (
+                "dsrc",
+                float("inf") if pd.isna(row.latency_ms_dsrc) else row.latency_ms_dsrc,
+                0.0 if pd.isna(row.pdr_dsrc) else row.pdr_dsrc,
+            ),
+            (
+                "pc5",
+                float("inf") if pd.isna(row.latency_ms_pc5) else row.latency_ms_pc5,
+                0.0 if pd.isna(row.pdr_pc5) else row.pdr_pc5,
+            ),
+            (
+                "5g",
+                float("inf") if pd.isna(row.latency_ms_5g) else row.latency_ms_5g,
+                0.0 if pd.isna(row.pdr_5g) else row.pdr_5g,
+            ),
         ]
-        # Filter by PDR threshold (>5%)
-        valid_options = [opt for opt in options if opt[2] > 0.05]
+        # Filter by centralized opportunistic PDR viability threshold
+        valid_options = [opt for opt in options if opt[2] > threshold]
         if not valid_options:
             keep = [opt for opt in options if opt[2] > 0.0]
             if keep:
                 best_rat = min(keep, key=lambda x: x[1])[0]
-                best_rat_list.append(best_rat)
-                previous_rat = best_rat
-                continue
             else:
-                fiveg = next((opt for opt in options if opt[0] == "5g"), None)
-                if fiveg and fiveg[2] > PDR_AVAILABILITY_THRESHOLD:
-                    best_rat = "5g"
-                else:
-                    best_rat = "NaN"
-                best_rat_list.append(best_rat)
-                previous_rat = best_rat
-                continue
+                best_rat = "NaN"
+            best_rat_list.append(best_rat)
+            previous_rat = best_rat
+            continue
 
         if len(valid_options) == 1 and valid_options[0][0] == "5g":
             best_rat = "5g"
@@ -440,10 +449,10 @@ def opportunistic_best_rat(df):
             best_rat = previous_rat
         else:
             fiveg = next((opt for opt in options if opt[0] == "5g"), None)
-            if fiveg and fiveg[2] > PDR_AVAILABILITY_THRESHOLD:
+            if fiveg and fiveg[2] > threshold:
                 best_rat = "5g"
             else:
-                best_rat = "NaN"
+                best_rat = min(valid_options, key=lambda x: x[1])[0]
 
         best_rat_list.append(best_rat)
         previous_rat = best_rat

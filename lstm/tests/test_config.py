@@ -1,6 +1,7 @@
 """
 Tests for config.py - scaler factories and configuration constants.
 """
+
 import pytest
 import numpy as np
 import sys
@@ -9,15 +10,30 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config import (
-    MIN_LAT, MAX_LAT, MIN_LON, MAX_LON,
-    MIN_LATENCY, MAX_LATENCY, MIN_PDR, MAX_PDR,
-    MIN_SINR_5G, MAX_SINR_5G, MIN_RSRP_5G, MAX_RSRP_5G,
-    MIN_RSRP_DSRC, MAX_RSRP_DSRC,
-    FEATURE_COLS, TARGET_COLS, FEATURES_COUNT,
-    create_gps_scaler, create_latency_scaler,
+    MIN_LAT,
+    MAX_LAT,
+    MIN_LON,
+    MAX_LON,
+    MIN_LATENCY,
+    MAX_LATENCY,
+    MIN_PDR,
+    MAX_PDR,
+    MIN_SINR_5G,
+    MAX_SINR_5G,
+    MIN_RSRP_5G,
+    MAX_RSRP_5G,
+    MIN_RSRP_DSRC,
+    MAX_RSRP_DSRC,
+    FEATURE_COLS,
+    TARGET_COLS,
+    FEATURES_COUNT,
+    create_gps_scaler,
+    create_latency_scaler,
     create_pdr_scaler,
-    create_throughput_scaler, create_sinr_5g_scaler,
-    create_rsrp_5g_scaler, create_rsrp_dsrc_scaler,
+    create_throughput_scaler,
+    create_sinr_5g_scaler,
+    create_rsrp_5g_scaler,
+    create_rsrp_dsrc_scaler,
     create_all_scalers,
 )
 
@@ -48,34 +64,34 @@ class TestConfigConstants:
 
     def test_feature_cols_structure(self):
         """Feature columns should match expected RAT configurations."""
-        assert '5g' in FEATURE_COLS
-        assert 'pc5' in FEATURE_COLS
-        assert 'dsrc' in FEATURE_COLS
+        assert "5g" in FEATURE_COLS
+        assert "pc5" in FEATURE_COLS
+        assert "dsrc" in FEATURE_COLS
 
         # All should have GPS coordinates
-        for rat in ['5g', 'pc5', 'dsrc']:
-            assert 'tx_latitude' in FEATURE_COLS[rat]
-            assert 'tx_longitude' in FEATURE_COLS[rat]
-            assert 'latency_ms' in FEATURE_COLS[rat]
-            assert 'pdr' in FEATURE_COLS[rat]
+        for rat in ["5g", "pc5", "dsrc"]:
+            assert "tx_latitude" in FEATURE_COLS[rat]
+            assert "tx_longitude" in FEATURE_COLS[rat]
+            assert "latency_ms" in FEATURE_COLS[rat]
+            assert "pdr" in FEATURE_COLS[rat]
 
         # 5G should have SINR and RSRP
-        assert 'sinr' in FEATURE_COLS['5g']
-        assert 'rsrp' in FEATURE_COLS['5g']
+        assert "sinr" in FEATURE_COLS["5g"]
+        assert "rsrp" in FEATURE_COLS["5g"]
 
         # DSRC should have two RSRP values
-        assert 'rsrp_1' in FEATURE_COLS['dsrc']
-        assert 'rsrp_2' in FEATURE_COLS['dsrc']
+        assert "rsrp_1" in FEATURE_COLS["dsrc"]
+        assert "rsrp_2" in FEATURE_COLS["dsrc"]
 
     def test_features_count_matches_feature_cols(self):
         """FEATURES_COUNT should match length of FEATURE_COLS lists."""
-        for rat in ['5g', 'pc5', 'dsrc']:
+        for rat in ["5g", "pc5", "dsrc"]:
             assert FEATURES_COUNT[rat] == len(FEATURE_COLS[rat])
 
     def test_target_cols_structure(self):
         """Target columns should be latency and PDR."""
-        assert 'latency_ms' in TARGET_COLS
-        assert 'pdr' in TARGET_COLS
+        assert "latency_ms" in TARGET_COLS
+        assert "pdr" in TARGET_COLS
         assert len(TARGET_COLS) == 2
 
 
@@ -86,8 +102,8 @@ class TestGpsScaler:
         """GPS scaler should be created successfully."""
         scaler = create_gps_scaler()
         assert scaler is not None
-        assert hasattr(scaler, 'transform')
-        assert hasattr(scaler, 'inverse_transform')
+        assert hasattr(scaler, "transform")
+        assert hasattr(scaler, "inverse_transform")
 
     def test_gps_scaler_min_values(self):
         """Minimum GPS values should transform to 0."""
@@ -120,11 +136,7 @@ class TestGpsScaler:
     def test_gps_scaler_batch_transform(self):
         """Scaler should handle batch transformations."""
         scaler = create_gps_scaler()
-        coords = np.array([
-            [43.558, 1.462],
-            [43.560, 1.467],
-            [43.564, 1.471]
-        ])
+        coords = np.array([[43.558, 1.462], [43.560, 1.467], [43.564, 1.471]])
         scaled = scaler.transform(coords)
         assert scaled.shape == coords.shape
         assert np.all(scaled >= 0)  # May exceed 1 for edge cases
@@ -282,9 +294,15 @@ class TestAllScalersFactory:
         """All expected scaler keys should be present."""
         scalers = create_all_scalers()
         expected_keys = [
-            'tx_latitude', 'tx_longitude',
-            'latency_ms', 'throughput', 'pdr',
-            'sinr', 'rsrp', 'rsrp_1', 'rsrp_2'
+            "tx_latitude",
+            "tx_longitude",
+            "latency_ms",
+            "throughput",
+            "pdr",
+            "sinr",
+            "rsrp",
+            "rsrp_1",
+            "rsrp_2",
         ]
         for key in expected_keys:
             assert key in scalers, f"Missing scaler for {key}"
@@ -292,11 +310,47 @@ class TestAllScalersFactory:
     def test_gps_scalers_share_instance(self):
         """tx_latitude and tx_longitude should share the same scaler."""
         scalers = create_all_scalers()
-        assert scalers['tx_latitude'] is scalers['tx_longitude']
+        assert scalers["tx_latitude"] is scalers["tx_longitude"]
 
     def test_all_scalers_have_transform(self):
         """All scalers should have transform method."""
         scalers = create_all_scalers()
         for name, scaler in scalers.items():
-            assert hasattr(scaler, 'transform'), f"Scaler {name} missing transform"
-            assert hasattr(scaler, 'inverse_transform'), f"Scaler {name} missing inverse_transform"
+            assert hasattr(scaler, "transform"), f"Scaler {name} missing transform"
+            assert hasattr(
+                scaler, "inverse_transform"
+            ), f"Scaler {name} missing inverse_transform"
+
+
+class TestScalerClipping:
+    """Regression tests for Catastrophic #2: all scalers must clip to [0, 1] for sigmoid outputs."""
+
+    def test_5g_latency_outliers_clip_to_unit_interval(self):
+        """5G tail latencies > 200ms (e.g. p95=391ms) must clip cleanly to 1.0, negatives to 0.0."""
+        scaler = create_latency_scaler("5g")
+        assert scaler.transform([[391.0]])[0, 0] == pytest.approx(1.0)
+        assert scaler.transform([[1000.0]])[0, 0] == pytest.approx(1.0)
+        assert scaler.transform([[-10.0]])[0, 0] == pytest.approx(0.0)
+        # In-range linear resolution preserved
+        assert scaler.transform([[100.0]])[0, 0] == pytest.approx(0.5)
+
+    def test_all_scalers_clip_out_of_range_values(self):
+        """Every factory scaler in create_all_scalers must clip below-min and above-max to [0, 1]."""
+        for rat in ("5g", "pc5", "dsrc"):
+            scalers = create_all_scalers(rat)
+            gps = scalers["tx_latitude"]
+            assert np.all(gps.transform([[0.0, 0.0]]) == 0.0)
+            assert np.all(gps.transform([[90.0, 180.0]]) == 1.0)
+
+            for key in (
+                "latency_ms",
+                "throughput",
+                "pdr",
+                "sinr",
+                "rsrp",
+                "rsrp_1",
+                "rsrp_2",
+            ):
+                s = scalers[key]
+                assert s.transform([[-1e6]])[0, 0] == pytest.approx(0.0)
+                assert s.transform([[1e6]])[0, 0] == pytest.approx(1.0)

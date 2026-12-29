@@ -22,8 +22,10 @@ Usage:
     sim = IntegratedQueueSimulator(rat_api, network_data)
     results = sim.run(duration=1000)
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import random
@@ -39,10 +41,19 @@ except ImportError:
     raise ImportError("SimPy is required. Install with: pip install simpy")
 
 from api_types import (
-    RATType, NetworkState, QueueContext, RATDecision,
-    PacketSizeDecision, TransmissionOutcome,
+    RATType,
+    NetworkState,
+    QueueContext,
+    RATDecision,
+    PacketSizeDecision,
+    TransmissionOutcome,
 )
-from config import OUTPUT_DIR, DEFAULT_TX_INTERVAL_MS, get_tx_interval_ms, PDR_CORRECTION_EXPONENT
+from config import (
+    OUTPUT_DIR,
+    DEFAULT_TX_INTERVAL_MS,
+    get_tx_interval_ms,
+    PDR_CORRECTION_EXPONENT,
+)
 from utils import row_to_network_state
 
 # Import from sub-modules
@@ -64,6 +75,7 @@ from queuesim.sim_types import TransmissionRecord, SimulationMetrics
 # =============================================================================
 # Queue Simulator (implements QueueSimulatorAPI interface)
 # =============================================================================
+
 
 class QueueSimulator:
     """
@@ -113,10 +125,14 @@ class QueueSimulator:
         # Current state
         self.current_rat: Optional[RATType] = None
         self._queue_depth: Dict[RATType, int] = {
-            RATType.DSRC: 0, RATType.PC5: 0, RATType.FiveG: 0,
+            RATType.DSRC: 0,
+            RATType.PC5: 0,
+            RATType.FiveG: 0,
         }
         self._queue_bytes: Dict[RATType, int] = {
-            RATType.DSRC: 0, RATType.PC5: 0, RATType.FiveG: 0,
+            RATType.DSRC: 0,
+            RATType.PC5: 0,
+            RATType.FiveG: 0,
         }
         self.recent_pdrs: List[float] = []
         self.pdr_window = 20  # Window for trend calculation
@@ -160,7 +176,7 @@ class QueueSimulator:
             pdr_trend = 0.0
         else:
             # Simple linear trend
-            recent = self.recent_pdrs[-self.pdr_window:]
+            recent = self.recent_pdrs[-self.pdr_window :]
             if len(recent) >= 2:
                 trend = (recent[-1] - recent[0]) / len(recent)
                 pdr_trend = max(-1.0, min(1.0, trend * 10))  # Scale to [-1, 1]
@@ -246,10 +262,12 @@ class QueueSimulator:
         # Update per-RAT and aggregate max queue depth
         rat_depth = self._queue_depth[rat]
         self.metrics.per_rat_max_queue_depth[rat] = max(
-            self.metrics.per_rat_max_queue_depth.get(rat, 0), rat_depth,
+            self.metrics.per_rat_max_queue_depth.get(rat, 0),
+            rat_depth,
         )
         self.metrics.max_queue_depth = max(
-            self.metrics.max_queue_depth, self.queue_depth,
+            self.metrics.max_queue_depth,
+            self.queue_depth,
         )
         return True
 
@@ -265,9 +283,7 @@ class QueueSimulator:
         self._queue_bytes[rat] = max(0, self._queue_bytes.get(rat, 0) - packet_size)
 
     def decide_packet_size(
-        self,
-        rat_decision: RATDecision,
-        current_time: float = 0.0
+        self, rat_decision: RATDecision, current_time: float = 0.0
     ) -> PacketSizeDecision:
         """
         Size packets based on RAT selection and moving window PDR.
@@ -277,6 +293,14 @@ class QueueSimulator:
 
         Implements QueueSimulatorAPI.decide_packet_size()
         """
+        if not isinstance(current_time, (int, float, np.number)) or isinstance(
+            current_time, bool
+        ):
+            raise TypeError(
+                f"current_time must be a numeric timestamp in seconds, "
+                f"got {type(current_time).__name__}"
+            )
+
         rat = rat_decision.selected_rat
 
         send_rate = 1000 / get_tx_interval_ms(rat)
@@ -317,7 +341,10 @@ class QueueSimulator:
             predicted_pdr = rat_decision.predicted_pdr
             current_size = dtmc.current_size
             pdr_for_decision = correct_pdr_for_packet_size(
-                predicted_pdr, self.base_packet_size, current_size, self.correction_exponent
+                predicted_pdr,
+                self.base_packet_size,
+                current_size,
+                self.correction_exponent,
             )
 
         # DTMC transition based on PDR
@@ -353,7 +380,7 @@ class QueueSimulator:
 
         # Keep window limited
         if len(self.recent_pdrs) > self.pdr_window * 2:
-            self.recent_pdrs = self.recent_pdrs[-self.pdr_window:]
+            self.recent_pdrs = self.recent_pdrs[-self.pdr_window :]
 
         # Record to DTMC for the RAT used
         dtmc = self.dtmc_sizers.get(outcome.rat_used)
@@ -375,6 +402,7 @@ class QueueSimulator:
 # =============================================================================
 # Integrated SimPy Simulation
 # =============================================================================
+
 
 class IntegratedQueueSimulator:
     """
@@ -537,7 +565,9 @@ class IntegratedQueueSimulator:
         size_factor = packet_size / self.base_packet_size
 
         # Total latency = base + tx_time + size adjustment + jitter
-        latency = (base_latency + tx_time_ms) * jitter_factor * (0.95 + 0.1 * size_factor)
+        latency = (
+            (base_latency + tx_time_ms) * jitter_factor * (0.95 + 0.1 * size_factor)
+        )
 
         return success, latency, tx_time_ms
 
@@ -604,7 +634,9 @@ class IntegratedQueueSimulator:
                 self.queue_sim.update_pdr_estimate(outcome)
 
                 # Track RAT usage even for drops
-                metrics.rat_usage[selected_rat] = metrics.rat_usage.get(selected_rat, 0) + 1
+                metrics.rat_usage[selected_rat] = (
+                    metrics.rat_usage.get(selected_rat, 0) + 1
+                )
                 continue
 
             # Attach routing info and put into per-RAT SimPy store
@@ -697,21 +729,23 @@ class IntegratedQueueSimulator:
             metrics.records.append(record)
 
             # Store result for export
-            self.results.append({
-                "timestamp": env.now,
-                "packet_id": packet["id"],
-                "rat": selected_rat.value,
-                "packet_size": packet_size,
-                "predicted_pdr": rat_decision.predicted_pdr,
-                "corrected_pdr": corrected_pdr,
-                "success": success,
-                "latency_ms": latency,
-                "tx_time_ms": tx_time,
-                "queue_depth": self.queue_sim._queue_depth.get(selected_rat, 0),
-                "dtmc_state": dtmc_state,
-                "latitude": state.latitude,
-                "longitude": state.longitude,
-            })
+            self.results.append(
+                {
+                    "timestamp": env.now,
+                    "packet_id": packet["id"],
+                    "rat": selected_rat.value,
+                    "packet_size": packet_size,
+                    "predicted_pdr": rat_decision.predicted_pdr,
+                    "corrected_pdr": corrected_pdr,
+                    "success": success,
+                    "latency_ms": latency,
+                    "tx_time_ms": tx_time,
+                    "queue_depth": self.queue_sim._queue_depth.get(selected_rat, 0),
+                    "dtmc_state": dtmc_state,
+                    "latitude": state.latitude,
+                    "longitude": state.longitude,
+                }
+            )
 
             # Simulate transmission delay (independent per RAT)
             yield env.timeout(latency / 1000.0)
@@ -790,6 +824,7 @@ class IntegratedQueueSimulator:
 
             # Compute per-RAT metrics from records
             from collections import defaultdict
+
             rat_records: Dict[RATType, List[TransmissionRecord]] = defaultdict(list)
             for r in metrics.records:
                 rat_records[r.rat].append(r)
@@ -809,7 +844,9 @@ class IntegratedQueueSimulator:
                 metrics.per_rat_max_latency_ms[rat] = float(max(rat_latencies))
                 # Per-RAT throughput (successful bytes / duration)
                 successful_bytes = sum(r.packet_size for r in recs if r.success)
-                duration = recs[-1].timestamp - recs[0].timestamp if len(recs) > 1 else 0.0
+                duration = (
+                    recs[-1].timestamp - recs[0].timestamp if len(recs) > 1 else 0.0
+                )
                 metrics.per_rat_throughput_bps[rat] = (
                     successful_bytes / duration if duration > 0 else 0.0
                 )
@@ -844,6 +881,7 @@ class IntegratedQueueSimulator:
 # Standalone Mode: Process Pre-computed RAT Decisions
 # =============================================================================
 
+
 def run_standalone(
     input_csv: str,
     output_csv: str,
@@ -871,7 +909,9 @@ def run_standalone(
     print(f"Loading RAT decisions from {input_csv}")
     data = pd.read_csv(input_csv)
 
-    print(f"Running simulation with {len(data)} packets (PHY limits: {enforce_phy_limits})")
+    print(
+        f"Running simulation with {len(data)} packets (PHY limits: {enforce_phy_limits})"
+    )
     simulator = IntegratedQueueSimulator(
         rat_api=None,  # Use pre-computed decisions
         network_data=data,
@@ -910,9 +950,11 @@ def run_standalone(
         lat_r = metrics.per_rat_mean_latency_ms.get(rat, 0)
         thr_r = metrics.per_rat_throughput_bps.get(rat, 0)
         drop_r = metrics.per_rat_dropped_packets.get(rat, 0)
-        print(f"  {rat.value:>4s}: {count:4d} pkts ({pct:5.1f}%)  "
-              f"PDR={pdr_r:.4f}  latency={lat_r:.2f}ms  "
-              f"throughput={thr_r:.0f} Bps  drops={drop_r}")
+        print(
+            f"  {rat.value:>4s}: {count:4d} pkts ({pct:5.1f}%)  "
+            f"PDR={pdr_r:.4f}  latency={lat_r:.2f}ms  "
+            f"throughput={thr_r:.0f} Bps  drops={drop_r}"
+        )
     print("=" * 60)
 
     # Save results
@@ -930,38 +972,44 @@ def run_standalone(
 # CLI Entry Point
 # =============================================================================
 
+
 def main():
     """CLI entry point."""
     parser = argparse.ArgumentParser(
         description="SimPy-based Queue Simulator with DTMC Packet Sizing"
     )
     parser.add_argument(
-        "--input", type=str, required=True,
-        help="Input CSV with RAT decisions or network data"
+        "--input",
+        type=str,
+        required=True,
+        help="Input CSV with RAT decisions or network data",
+    )
+    parser.add_argument("--output", type=str, help="Output CSV for simulation results")
+    parser.add_argument(
+        "--arrival-rate",
+        type=float,
+        default=10.0,
+        help="Packet arrival rate in Hz (default: 10)",
     )
     parser.add_argument(
-        "--output", type=str,
-        help="Output CSV for simulation results"
+        "--base-size",
+        type=int,
+        default=1024,
+        help="Base packet size for PDR correction (default: 1024)",
     )
     parser.add_argument(
-        "--arrival-rate", type=float, default=10.0,
-        help="Packet arrival rate in Hz (default: 10)"
+        "--correction-exp",
+        type=float,
+        default=0.8,
+        help="PDR correction exponent (default: 0.8)",
     )
     parser.add_argument(
-        "--base-size", type=int, default=1024,
-        help="Base packet size for PDR correction (default: 1024)"
+        "--seed", type=int, default=None, help="Random seed for reproducibility"
     )
     parser.add_argument(
-        "--correction-exp", type=float, default=0.8,
-        help="PDR correction exponent (default: 0.8)"
-    )
-    parser.add_argument(
-        "--seed", type=int, default=None,
-        help="Random seed for reproducibility"
-    )
-    parser.add_argument(
-        "--no-phy-limits", action="store_true",
-        help="Disable PHY-layer constraints (unbounded queue, no TX limits)"
+        "--no-phy-limits",
+        action="store_true",
+        help="Disable PHY-layer constraints (unbounded queue, no TX limits)",
     )
 
     args = parser.parse_args()

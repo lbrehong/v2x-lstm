@@ -135,15 +135,15 @@ class TestGetLatestModel:
         assert result is not None
         assert "lstm_5g_1000000.pt" in result
 
-    def test_get_latest_model_explicit_keras_extension(self, tmp_path):
-        """Should still find legacy .keras models when extension='keras' is passed."""
-        (tmp_path / "lstm_5g_1000000.keras").touch()
+    def test_get_latest_model_custom_extension(self, tmp_path):
+        """Should find models matching a custom extension when explicitly specified."""
+        (tmp_path / "lstm_5g_1000000.ckpt").touch()
         (tmp_path / "lstm_5g_2000000.pt").touch()
 
-        result_keras = get_latest_model("lstm", "5g", str(tmp_path), extension="keras")
+        result_custom = get_latest_model("lstm", "5g", str(tmp_path), extension="ckpt")
         result_pt = get_latest_model("lstm", "5g", str(tmp_path))
 
-        assert "lstm_5g_1000000.keras" in result_keras
+        assert "lstm_5g_1000000.ckpt" in result_custom
         assert "lstm_5g_2000000.pt" in result_pt
 
 

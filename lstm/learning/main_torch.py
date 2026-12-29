@@ -10,11 +10,14 @@ Usage:
     python -m learning.main_torch --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --data /path/to/logs
     python -m learning.main_torch --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --npz /path/to/preprocessed.npz
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 import time
@@ -31,14 +34,26 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 import config
 from config import (
-    TIMESTEPS, EPOCHS, BATCH_SIZE, VALIDATION_SPLIT, EARLY_STOPPING_PATIENCE,
-    get_tx_interval_ms, PDR_WINDOW, TARGET_COLS, MODEL_DIR, FEATURES_COUNT,
+    TIMESTEPS,
+    EPOCHS,
+    BATCH_SIZE,
+    VALIDATION_SPLIT,
+    EARLY_STOPPING_PATIENCE,
+    get_tx_interval_ms,
+    PDR_WINDOW,
+    TARGET_COLS,
+    MODEL_DIR,
+    FEATURES_COUNT,
 )
 from utils import find_files_with_string, get_latest_model, ensure_dir_exists
 from learning.data_preprocessing import preprocess_lstm_input, compute_pdr_rolling
 from learning.model_torch import (
-    build_model_torch, fit_torch, EarlyStopping, automatic_train_torch,
-    save_torch_model, load_torch_model,
+    build_model_torch,
+    fit_torch,
+    EarlyStopping,
+    automatic_train_torch,
+    save_torch_model,
+    load_torch_model,
 )
 
 
@@ -57,7 +72,9 @@ def load_csv_data(base_path, file_list, pdr_window, tx_interval):
         df_part["tx_latitude"] = df_part["tx_latitude"].interpolate().bfill()
         df_part["tx_longitude"] = df_part["tx_longitude"].interpolate().bfill()
         print("Computing rolling PDR...")
-        df_part = compute_pdr_rolling(df_part, "tx_timestamp_ms", pdr_window, tx_interval)
+        df_part = compute_pdr_rolling(
+            df_part, "tx_timestamp_ms", pdr_window, tx_interval
+        )
         dfs.append(df_part)
     return pd.concat(dfs, ignore_index=True)
 
@@ -76,20 +93,26 @@ def prepare_data(df, df_new, rat, data_npz, output_dir):
         X_new_data = data["x_new_data"] if "x_new_data" in data else None
         y_new_data = data["y_new_data"] if "y_new_data" in data else None
         if X_new_data is not None:
-            print(f"Loaded preprocessed data: {X_train.shape[0]} training, {X_new_data.shape[0]} new samples")
+            print(
+                f"Loaded preprocessed data: {X_train.shape[0]} training, {X_new_data.shape[0]} new samples"
+            )
         else:
-            print(f"Loaded preprocessed data: {X_train.shape[0]} training samples (no new data)")
+            print(
+                f"Loaded preprocessed data: {X_train.shape[0]} training samples (no new data)"
+            )
     else:
         print("Starting data preprocessing...")
         print("Processing training set...")
         (X_train, y_train, scalers) = preprocess_lstm_input(
-            df, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS)
+            df, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS
+        )
 
         X_new_data, y_new_data = None, None
         if df_new is not None:
             print("Processing new data set...")
             (X_new_data, y_new_data, scalers) = preprocess_lstm_input(
-                df_new, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS)
+                df_new, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS
+            )
         print("Preprocessing complete.")
 
         npz_path = os.path.join(output_dir, f"{rat}_lstm_data.npz")
@@ -120,14 +143,29 @@ class TorchMetricsLogger:
         pass
 
     def on_train_begin(self):
-        filepath = os.path.join(config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv")
+        filepath = os.path.join(
+            config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv"
+        )
         with open(filepath, mode="w", newline="") as file:
             writer = csv.writer(file)
-            writer.writerow(["Epoch", "Time (seconds)",
-                              "Train Loss (Latency)", "Train Loss (PDR)", "Total Train Loss",
-                              "Val Loss (Latency)", "Val Loss (PDR)", "Total Val Loss",
-                              "Train RMSE (Latency)", "Train RMSE (PDR)", "Total Train RMSE",
-                              "Val RMSE (Latency)", "Val RMSE (PDR)", "Total Val RMSE"])
+            writer.writerow(
+                [
+                    "Epoch",
+                    "Time (seconds)",
+                    "Train Loss (Latency)",
+                    "Train Loss (PDR)",
+                    "Total Train Loss",
+                    "Val Loss (Latency)",
+                    "Val Loss (PDR)",
+                    "Total Val Loss",
+                    "Train RMSE (Latency)",
+                    "Train RMSE (PDR)",
+                    "Total Train RMSE",
+                    "Val RMSE (Latency)",
+                    "Val RMSE (PDR)",
+                    "Total Val RMSE",
+                ]
+            )
 
     def on_epoch_begin(self, epoch):
         self.start_time = time.time()
@@ -150,16 +188,29 @@ class TorchMetricsLogger:
         total_train_rmse = np.sqrt(total_train_loss) if total_train_loss else None
         total_val_rmse = np.sqrt(total_val_loss) if total_val_loss else None
 
-        filepath = os.path.join(config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv")
+        filepath = os.path.join(
+            config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv"
+        )
         with open(filepath, mode="a", newline="") as file:
             writer = csv.writer(file)
-            writer.writerow([
-                epoch + 1, epoch_time,
-                train_loss_latency, train_loss_pdr, total_train_loss,
-                val_loss_latency, val_loss_pdr, total_val_loss,
-                train_rmse_latency, train_rmse_pdr, total_train_rmse,
-                val_rmse_latency, val_rmse_pdr, total_val_rmse,
-            ])
+            writer.writerow(
+                [
+                    epoch + 1,
+                    epoch_time,
+                    train_loss_latency,
+                    train_loss_pdr,
+                    total_train_loss,
+                    val_loss_latency,
+                    val_loss_pdr,
+                    total_val_loss,
+                    train_rmse_latency,
+                    train_rmse_pdr,
+                    total_train_rmse,
+                    val_rmse_latency,
+                    val_rmse_pdr,
+                    total_val_rmse,
+                ]
+            )
 
     def on_train_end(self):
         pass
@@ -168,22 +219,52 @@ class TorchMetricsLogger:
 def parse_args():
     """Parse command-line arguments (identical to learning.main plus --seed)."""
     parser = argparse.ArgumentParser(
-        description="LSTM/GRU/RNN Model Training and Prediction for RAT Selection (PyTorch)")
-    parser.add_argument('--npz', type=str, help="Path to preprocessed NPZ archive (skips CSV processing)")
-    parser.add_argument('--data', type=str, help="Path to folder containing training CSV log files")
-    parser.add_argument('--new_data', type=str, help="Path to folder containing new data for incremental learning")
-    parser.add_argument('--rat', type=str, required=True, choices=['5g', 'pc5', 'dsrc'],
-                         help="RAT type: 5g (5G SA), pc5 (C-V2X PC5), or dsrc")
-    parser.add_argument("--load", type=str,
-                         help="Model path to load, empty for most recent, or 'none' to train from scratch")
-    parser.add_argument("--epochs", type=int, help="Number of training epochs (default: 100)")
-    parser.add_argument("--model", type=str, required=True, choices=['lstm', 'gru', 'rnn'],
-                         help="RNN architecture type: lstm, gru, or rnn (SimpleRNN)")
-    parser.add_argument("--seed", type=int, help="Random seed for reproducible training")
+        description="LSTM/GRU/RNN Model Training and Prediction for RAT Selection (PyTorch)"
+    )
+    parser.add_argument(
+        "--npz",
+        type=str,
+        help="Path to preprocessed NPZ archive (skips CSV processing)",
+    )
+    parser.add_argument(
+        "--data", type=str, help="Path to folder containing training CSV log files"
+    )
+    parser.add_argument(
+        "--new_data",
+        type=str,
+        help="Path to folder containing new data for incremental learning",
+    )
+    parser.add_argument(
+        "--rat",
+        type=str,
+        required=True,
+        choices=["5g", "pc5", "dsrc"],
+        help="RAT type: 5g (5G SA), pc5 (C-V2X PC5), or dsrc",
+    )
+    parser.add_argument(
+        "--load",
+        type=str,
+        help="Model path to load, empty for most recent, or 'none' to train from scratch",
+    )
+    parser.add_argument(
+        "--epochs", type=int, help="Number of training epochs (default: 100)"
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        required=True,
+        choices=["lstm", "gru", "rnn"],
+        help="RNN architecture type: lstm, gru, or rnn (SimpleRNN)",
+    )
+    parser.add_argument(
+        "--seed", type=int, help="Random seed for reproducible training"
+    )
     return parser.parse_args()
 
 
-def train_single_model_torch(model_type, timesteps, features, X_train, y_train_dict, rat, epochs):
+def train_single_model_torch(
+    model_type, timesteps, features, X_train, y_train_dict, rat, epochs
+):
     """Build, train, and save a single PyTorch model (mirrors train_single_model)."""
     display_name = {"lstm": "LSTM", "gru": "GRU", "rnn": "SimpleRNN"}[model_type]
     print("=" * 60)
@@ -191,17 +272,41 @@ def train_single_model_torch(model_type, timesteps, features, X_train, y_train_d
 
     model = build_model_torch(model_type, timesteps, features)
     metrics_logger = TorchMetricsLogger(model_type, rat)
-    early_stopping = EarlyStopping(monitor="loss", patience=EARLY_STOPPING_PATIENCE,
-                                    restore_best_weights=True)
-    history = fit_torch(model, X_train, y_train_dict, epochs=epochs, batch_size=BATCH_SIZE,
-                         validation_split=VALIDATION_SPLIT,
-                         callbacks=[metrics_logger, early_stopping], verbose=1)
+    early_stopping = EarlyStopping(
+        monitor="loss", patience=EARLY_STOPPING_PATIENCE, restore_best_weights=True
+    )
+    history = fit_torch(
+        model,
+        X_train,
+        y_train_dict,
+        epochs=epochs,
+        batch_size=BATCH_SIZE,
+        validation_split=VALIDATION_SPLIT,
+        callbacks=[metrics_logger, early_stopping],
+        verbose=1,
+    )
 
     save_path = os.path.join(MODEL_DIR, f"{model_type}_{rat}_{int(time.time())}.pt")
     save_torch_model(model, save_path)
     print(f"{display_name} model saved to {save_path}")
 
     return model, history
+
+
+def resolve_load_model_path(
+    load_arg,
+    model_type: str,
+    rat: str,
+    model_dir: str = MODEL_DIR,
+):
+    """Resolve CLI --load argument to a concrete .pt path, or None to train fresh."""
+    if load_arg == "none":
+        return None
+    if load_arg:
+        if os.path.exists(load_arg):
+            return load_arg
+        return os.path.join(model_dir, os.path.basename(load_arg))
+    return get_latest_model(model_type, rat, model_dir, extension="pt")
 
 
 def main():
@@ -213,6 +318,7 @@ def main():
 
     if args.seed is not None:
         from learning.seed import set_torch_seed
+
         set_torch_seed(args.seed)
 
     PATH = args.data
@@ -240,20 +346,8 @@ def main():
             raise ValueError(f"No matching files found for trim_{RAT} in {PATH_NEW}")
         new_file = new_files[0]
 
-    if args.load == "none":
-        MODEL_PATH = None
-        LOAD = False
-    elif args.load:
-        MODEL_PATH = os.path.join(MODEL_DIR, os.path.basename(args.load))
-        LOAD = True
-    else:
-        existing = get_latest_model(MODEL_TYPE, RAT, extension="pt")
-        if existing:
-            MODEL_PATH = existing
-            LOAD = True
-        else:
-            MODEL_PATH = None
-            LOAD = False
+    MODEL_PATH = resolve_load_model_path(args.load, MODEL_TYPE, RAT, MODEL_DIR)
+    LOAD = args.load != "none"
 
     df, df_new = None, None
     if PATH and not DATA_NPZ:
@@ -262,7 +356,8 @@ def main():
             df_new = load_csv_data(PATH_NEW, [new_file], PDR_WINDOW, tx_interval)
 
     X_train, y_train, X_new_data, y_new_data = prepare_data(
-        df, df_new, RAT, DATA_NPZ, config.OUTPUT_DIR)
+        df, df_new, RAT, DATA_NPZ, config.OUTPUT_DIR
+    )
 
     y_train_dict = {
         "latency_ms": y_train[:, 0],
@@ -270,39 +365,63 @@ def main():
     }
 
     if LOAD and MODEL_PATH and os.path.exists(MODEL_PATH):
-        if MODEL_TYPE not in MODEL_PATH:
-            raise ValueError(f"Model file '{MODEL_PATH}' does not match type '{MODEL_TYPE}'")
+        if MODEL_TYPE not in os.path.basename(MODEL_PATH):
+            raise ValueError(
+                f"Model file '{MODEL_PATH}' does not match type '{MODEL_TYPE}'"
+            )
 
         print(f"Loading existing {MODEL_TYPE} model for {RAT}...")
-        model_path = get_latest_model(MODEL_TYPE, RAT, extension="pt")
-        model = load_torch_model(model_path)
+        model = load_torch_model(MODEL_PATH)
 
-        with open(os.path.join(config.OUTPUT_DIR,
-                                f"{MODEL_TYPE}_{RAT}_training_history_pt.json"), "r") as f:
-            history = json.load(f)
+        history_path = os.path.join(
+            config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history_pt.json"
+        )
+        if os.path.exists(history_path):
+            with open(history_path, "r") as f:
+                history = json.load(f)
+        else:
+            history = {}
 
-        print(f"{MODEL_TYPE.upper()} model loaded: {model_path}")
+        print(f"{MODEL_TYPE.upper()} model loaded: {MODEL_PATH}")
     else:
         if not LOAD:
             print(f"No model specified, building new {MODEL_TYPE} model (PyTorch)...")
         elif not MODEL_PATH or not os.path.exists(MODEL_PATH):
-            print(f"No existing model found, building new {MODEL_TYPE} model (PyTorch)...")
+            print(
+                f"No existing model found, building new {MODEL_TYPE} model (PyTorch)..."
+            )
 
         model, history = train_single_model_torch(
-            MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, RAT, epochs)
+            MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, RAT, epochs
+        )
 
-        with open(os.path.join(config.OUTPUT_DIR,
-                                f"{MODEL_TYPE}_{RAT}_training_history_pt.json"), "w") as f:
+        with open(
+            os.path.join(
+                config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history_pt.json"
+            ),
+            "w",
+        ) as f:
             json.dump(history, f)
 
     if X_new_data is not None:
         print("=" * 60)
-        print(f"Starting automatic incremental retraining for {MODEL_TYPE} (PyTorch)...")
+        print(
+            f"Starting automatic incremental retraining for {MODEL_TYPE} (PyTorch)..."
+        )
         print("=" * 60)
-        automatic_train_torch(model, X_new_data, y_new_data, 32, 500, 0.15,
-                               os.path.join(config.OUTPUT_DIR,
-                                            f"prediction_log_{MODEL_TYPE}_{RAT}_pt.csv"),
-                               RAT, MODEL_TYPE)
+        automatic_train_torch(
+            model,
+            X_new_data,
+            y_new_data,
+            32,
+            500,
+            0.15,
+            os.path.join(
+                config.OUTPUT_DIR, f"prediction_log_{MODEL_TYPE}_{RAT}_pt.csv"
+            ),
+            RAT,
+            MODEL_TYPE,
+        )
     else:
         print("No new data provided. Skipping incremental retraining.")
 

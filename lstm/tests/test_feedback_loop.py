@@ -987,9 +987,12 @@ class TestRunFeedbackLoop:
 
         log_df = pd.read_csv(os.path.join(output_dir, "feedback_loop_log.csv"))
         sim_times = log_df["sim_time"].values
-        # Each step increments by 0.1; first row starts at 0.0
+        # Each step increments by max(TX_INTERVAL_MS) / 1000 (0.05s); first row starts at 0.0
+        from config import TX_INTERVAL_MS
+
+        step_s = max(TX_INTERVAL_MS.values()) / 1000.0
         expected_first = 0.0
-        expected_last = 0.1 * 24  # 25 rows, 0-indexed: last sim_time = 2.4
+        expected_last = step_s * 24  # 25 rows, 0-indexed: last sim_time = 1.2
         assert sim_times[0] == pytest.approx(expected_first, abs=1e-3)
         assert sim_times[-1] == pytest.approx(expected_last, abs=1e-3)
 
@@ -2057,3 +2060,417 @@ class TestFeedbackLoopCausalityAndPerturbation:
             assert not np.allclose(
                 x_batch[:, -1, lat_col], y_lat, atol=1e-3
             ), f"Target leakage detected for {rat_str}: seq[-1] matches y_lat!"
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for Catastrophic #3: ablation matrix, 0.0 PDR, opportunistic
+# isolation, single DTMC transition, +1 marginal load, sim_dt, queue backlog
+# ---------------------------------------------------------------------------
+
+
+class TestFeedbackLoopCatastrophic3:
+    """Regression tests covering all Catastrophic #3 validity & ablation fixes."""
+
+    def test_exact_six_unique_variant_passes_no_duplicates(
+        self, super_merged_csv, tmp_path
+    ):
+        """Full multi-vehicle run must invoke exactly 6 unique ablation variants (including
+        both no-prediction + DTMC negative control and no-prediction + fixed size)."""
+        import scripts.feedback_loop as fl
+
+        orig_run = fl.run_multi_vehicle_loop
+        invocations = []
+
+        def spy_run(*args, **kwargs):
+            c = kwargs.get("enable_contention", True)
+            d = kwargs.get("enable_dtmc", True)
+            p = kwargs.get("enable_pqos", True)
+            invocations.append((c, d, p))
+            return orig_run(*args, **kwargs)
+
+        mock_api = TestRunMultiVehicleLoop()._make_mock_api()
+        output_dir = str(tmp_path / "output")
+        model_dir = str(tmp_path / "models")
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator",
+            side_effect=lambda **kw: TestRunMultiVehicleLoop()._make_mock_qsim(),
+        ), patch(
+            "scripts.feedback_loop.run_multi_vehicle_loop", side_effect=spy_run
+        ), patch(
+            "config.OUTPUT_DIR", output_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            spy_run(
+                input_csv=super_merged_csv,
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                num_vehicles=2,
+            )
+
+        expected_variants = {
+            (True, True, True),  # Full pQoS + contention mitigation + DTMC
+            (False, True, True),  # _baseline: pQoS + no contention mitigation + DTMC
+            (True, False, True),  # _no_dtmc: pQoS + contention mitigation + fixed
+            (
+                False,
+                False,
+                True,
+            ),  # _baseline_no_dtmc: pQoS + no contention mitigation + fixed
+            (
+                False,
+                True,
+                False,
+            ),  # _nopqos_baseline: no prediction + DTMC (negative control)
+            (False, False, False),  # _nopqos_baseline_no_dtmc: no prediction + fixed
+        }
+        assert (
+            len(invocations) == 6
+        ), f"Expected 6 runs, got {len(invocations)}: {invocations}"
+        assert set(invocations) == expected_variants
+
+        # Verify distinct CSV outputs were generated for both no-prediction baselines
+        assert os.path.exists(
+            os.path.join(output_dir, "feedback_multi_nopqos_baseline_summary.csv")
+        )
+        assert os.path.exists(
+            os.path.join(
+                output_dir, "feedback_multi_nopqos_baseline_no_dtmc_summary.csv"
+            )
+        )
+
+    def test_zero_actual_pdr_not_masked_by_predicted_pdr(self, tmp_path):
+        """actual_pdr == 0.0 (total outage) must NOT fall back to predicted_pdr."""
+        from scripts.feedback_loop import run_feedback_loop, run_multi_vehicle_loop
+
+        n_rows = 8
+        csv_path = tmp_path / "zero_pdr.csv"
+        pd.DataFrame(
+            {
+                "tx_latitude": np.full(n_rows, 43.560),
+                "tx_longitude": np.full(n_rows, 1.467),
+                "latency_ms_5g": np.full(n_rows, 20.0),
+                "sinr": np.full(n_rows, 15.0),
+                "rsrp": np.full(n_rows, -90.0),
+                "pdr_5g": np.zeros(n_rows),
+                "latency_ms_pc5": np.full(n_rows, 10.0),
+                "pdr_pc5": np.zeros(n_rows),  # Total outage!
+                "rsrp_1": np.full(n_rows, -90.0),
+                "rsrp_2": np.full(n_rows, -90.0),
+                "latency_ms_dsrc": np.full(n_rows, 8.0),
+                "pdr_dsrc": np.zeros(n_rows),
+            }
+        ).to_csv(csv_path, index=False)
+
+        mock_api = TestRunFeedbackLoop()._make_mock_api()
+        # Model optimistically predicts 0.995 PDR despite actual outage of 0.0
+        mock_api.select_rat.return_value = RATDecision(
+            selected_rat=RATType.PC5,
+            confidence=0.95,
+            predicted_latency_ms=10.0,
+            predicted_pdr=0.995,
+            all_predictions={RATType.PC5: (10.0, 0.995)},
+            model_type="lstm",
+        )
+
+        out1 = str(tmp_path / "out_1v")
+        out2 = str(tmp_path / "out_mv")
+        model_dir = str(tmp_path / "models")
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("config.OUTPUT_DIR", out1), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            s1 = run_feedback_loop(
+                input_csv=str(csv_path),
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                enable_dtmc=False,
+            )
+
+        assert s1["achieved_pdr"] == 0.0
+        assert s1["successful"] == 0
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch("config.OUTPUT_DIR", out2), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            s2 = run_multi_vehicle_loop(
+                input_csv=str(csv_path),
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                num_vehicles=3,
+                enable_contention=False,
+                enable_dtmc=False,
+                run_variants=False,
+            )
+
+        assert s2["achieved_pdr"] == 0.0
+        assert s2["successful_packets"] == 0
+
+    def test_opportunistic_sticky_state_isolated_per_vehicle(self, tmp_path):
+        """Vehicle 0's opportunistic _previous_rat must not leak into Vehicle 1."""
+        from selection.api import RATSelectionAPI
+        from scripts.feedback_loop import run_multi_vehicle_loop
+
+        n_rows = 4
+        csv_path = tmp_path / "opp_iso.csv"
+        pd.DataFrame(
+            {
+                "tx_latitude": np.full(n_rows, 43.560),
+                "tx_longitude": np.full(n_rows, 1.467),
+                "latency_ms_5g": np.full(n_rows, 30.0),
+                "sinr": np.full(n_rows, 20.0),
+                "rsrp": np.full(n_rows, -85.0),
+                "pdr_5g": np.full(n_rows, 0.99),
+                "latency_ms_pc5": np.full(n_rows, 15.0),
+                "pdr_pc5": np.full(n_rows, 0.95),
+                "rsrp_1": np.full(n_rows, -80.0),
+                "rsrp_2": np.full(n_rows, -80.0),
+                "latency_ms_dsrc": np.full(n_rows, 10.0),
+                "pdr_dsrc": np.full(n_rows, 0.95),
+            }
+        ).to_csv(csv_path, index=False)
+
+        with patch("selection.api.get_latest_model", return_value=None):
+            real_api = RATSelectionAPI(model_type="lstm")
+
+        # On row 0: give Vehicle 0 only PC5 viable (lat=10, pdr=0.95; DSRC pdr=0.0),
+        # and Vehicle 1 only DSRC viable (lat=10, pdr=0.95; PC5 pdr=0.0).
+        # On rows 1..3: both PC5 and DSRC are viable — sticky policy MUST keep
+        # Vehicle 0 on PC5 and Vehicle 1 on DSRC!
+        call_counter = {"n": 0}
+
+        def custom_perturb(state, rng):
+            idx_call = call_counter["n"]
+            call_counter["n"] += 1
+            step = idx_call // 2
+            vid = idx_call % 2
+            d = state.to_dict()
+            if step == 0:
+                if vid == 0:
+                    d["dsrc_pdr"] = 0.0
+                    d["pc5_pdr"] = 0.95
+                else:
+                    d["pc5_pdr"] = 0.0
+                    d["dsrc_pdr"] = 0.95
+            else:
+                d["dsrc_pdr"] = 0.95
+                d["pc5_pdr"] = 0.95
+            return NetworkState.from_dict(d)
+
+        out_dir = str(tmp_path / "out_opp")
+        model_dir = str(tmp_path / "models")
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=real_api
+        ), patch(
+            "scripts.feedback_loop._perturb_state", side_effect=custom_perturb
+        ), patch(
+            "config.OUTPUT_DIR", out_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            run_multi_vehicle_loop(
+                input_csv=str(csv_path),
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                num_vehicles=2,
+                enable_contention=False,
+                enable_dtmc=True,  # Also confirms no-pQoS + DTMC negative control works!
+                enable_pqos=False,
+                run_variants=False,
+            )
+
+        log_df = pd.read_csv(
+            os.path.join(out_dir, "feedback_multi_nopqos_baseline_log.csv")
+        )
+        v0_rats = log_df[log_df["vehicle_id"] == 0]["selected_rat"].tolist()
+        v1_rats = log_df[log_df["vehicle_id"] == 1]["selected_rat"].tolist()
+        assert v0_rats == ["pc5"] * n_rows, f"Vehicle 0 lost sticky PC5: {v0_rats}"
+        assert v1_rats == ["dsrc"] * n_rows, f"Vehicle 1 lost sticky DSRC: {v1_rats}"
+
+    def test_phase25_single_dtmc_transition_marginal_load_and_unavailable_vacates(
+        self, super_merged_csv, tmp_path
+    ):
+        """Phase 2.5 must:
+        1. Call DTMC transition at most ONCE per vehicle per step (no double transition).
+        2. Pass +1 marginal vehicle count for alternative RATs in contention_context.
+        3. Vacate the contended RAT when re-selection returns UNAVAILABLE.
+        """
+        from queuesim.queue_simulator import QueueSimulator
+        from scripts.feedback_loop import run_multi_vehicle_loop
+
+        mock_api = TestRunMultiVehicleLoop()._make_mock_api()
+        seen_contexts = []
+        created_qsims = []
+        orig_qsim_cls = QueueSimulator
+
+        def make_real_qsim(**kw):
+            qs = orig_qsim_cls(**kw)
+            created_qsims.append(qs)
+            return qs
+
+        reselect_counter = {"n": 0}
+
+        def side_effect_select(
+            state, queue_ctx=None, contention_context=None, tx_interval_ms=None
+        ):
+            if contention_context is not None:
+                seen_contexts.append(dict(contention_context))
+                reselect_counter["n"] += 1
+                # Make the very first Phase 2.5 call return UNAVAILABLE to test vacating
+                if reselect_counter["n"] == 1:
+                    return RATDecision(
+                        selected_rat=RATType.UNAVAILABLE,
+                        confidence=0.0,
+                        predicted_latency_ms=float("inf"),
+                        predicted_pdr=0.0,
+                        all_predictions={},
+                        model_type="lstm",
+                    )
+                return RATDecision(
+                    selected_rat=RATType.FiveG,
+                    confidence=0.9,
+                    predicted_latency_ms=15.0,
+                    predicted_pdr=0.995,
+                    all_predictions={RATType.FiveG: (15.0, 0.995)},
+                    model_type="lstm",
+                )
+            return RATDecision(
+                selected_rat=RATType.PC5,
+                confidence=0.9,
+                predicted_latency_ms=8.0,
+                predicted_pdr=0.995,
+                all_predictions={RATType.PC5: (8.0, 0.995)},
+                model_type="lstm",
+            )
+
+        mock_api.select_rat.side_effect = side_effect_select
+        out_dir = str(tmp_path / "out_p25")
+        model_dir = str(tmp_path / "models")
+        num_vehicles = 18
+
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop.QueueSimulator", side_effect=make_real_qsim
+        ), patch(
+            "config.OUTPUT_DIR", out_dir
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            summary = run_multi_vehicle_loop(
+                input_csv=super_merged_csv,
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                num_vehicles=num_vehicles,
+                enable_contention=True,
+                enable_dtmc=True,
+                run_variants=False,
+            )
+
+        # 1. Phase 2.5 ran and passed +1 marginal count on alternative RATs (5G & DSRC)
+        assert len(seen_contexts) > 0
+        first_ctx = seen_contexts[0]
+        assert first_ctx[RATType.PC5][0] == num_vehicles
+        assert first_ctx[RATType.FiveG][0] == 1  # 0 current + 1 migrating vehicle
+        assert first_ctx[RATType.DSRC][0] == 1  # 0 current + 1 migrating vehicle
+
+        # 2. UNAVAILABLE in Phase 2.5 vacated the vehicle (1 fewer packet than 25 * 18)
+        assert summary["total_packets"] == 25 * num_vehicles - 1
+
+        # 3. Every vehicle's total DTMC transitions across all RATs <= number of steps (25)
+        for v, qs in enumerate(created_qsims):
+            total_transitions = sum(len(d.history) for d in qs.dtmc_sizers.values())
+            assert (
+                total_transitions <= 25
+            ), f"Vehicle {v} had {total_transitions} DTMC transitions in 25 steps (double-transition bug!)"
+
+    def test_sim_dt_default_matches_50ms_override(self, super_merged_csv, tmp_path):
+        """Default sim_tx_interval_ms=None should align with 50ms CSV cadence (not 0.1s)."""
+        from scripts.feedback_loop import run_feedback_loop
+
+        results = []
+        for override in (None, 50):
+            mock_api = TestRunFeedbackLoop()._make_mock_api()
+            out_dir = str(tmp_path / f"out_{override}")
+            model_dir = str(tmp_path / f"models_{override}")
+            with patch(
+                "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+            ), patch("config.OUTPUT_DIR", out_dir), patch(
+                "scripts.feedback_loop.MODEL_DIR", model_dir
+            ):
+                s = run_feedback_loop(
+                    input_csv=super_merged_csv,
+                    model_type="lstm",
+                    seed=42,
+                    retrain_interval=9999,
+                    sim_tx_interval_ms=override,
+                    enable_dtmc=False,
+                )
+            results.append(s)
+
+        assert results[0]["throughput_bytes_per_s"] == pytest.approx(
+            results[1]["throughput_bytes_per_s"], rel=1e-6
+        )
+
+    def test_queue_backlog_and_overflow_active_in_feedback_loop(self, tmp_path):
+        """With real QueueSimulator, queue_depth is active (>=1), rises on failures, and drops on overflow."""
+        from collections import deque
+        from queuesim.queue_simulator import QueueSimulator
+        from scripts.feedback_loop import _step_queue_backlog
+
+        qsim = QueueSimulator(base_packet_size=1024, enforce_phy_limits=True)
+        pending = {RATType.DSRC: deque(), RATType.PC5: deque(), RATType.FiveG: deque()}
+
+        # Step 1: TX succeeds -> logged depth is 1, then drained back to 0
+        delivered, _, _, depth1 = _step_queue_backlog(
+            qsim, pending, RATType.PC5, 1024, lambda: (True, 10.0, 0.99)
+        )
+        assert delivered is True
+        assert depth1 == 1
+        assert qsim.queue_depth == 0
+
+        # Step 2: TX fails -> retained for 1 retry so queue_depth == 1 entering Step 3
+        delivered2, _, _, depth2 = _step_queue_backlog(
+            qsim, pending, RATType.PC5, 1024, lambda: (False, 10.0, 0.5)
+        )
+        assert delivered2 is False
+        assert depth2 == 1
+        assert qsim.queue_depth == 1
+        assert qsim.get_queue_context().urgency_level > 0.0
+
+        # Step 3: TX succeeds -> logged depth is 2 (current + backlogged), drains both to 0
+        delivered3, _, _, depth3 = _step_queue_backlog(
+            qsim, pending, RATType.PC5, 1024, lambda: (True, 10.0, 0.99)
+        )
+        assert delivered3 is True
+        assert depth3 == 2
+        assert qsim.queue_depth == 0
+
+        # Overflow: oversized packet exceeding PC5 PHY queue capacity is dropped without TX
+        tx_called = {"flag": False}
+
+        def should_not_run():
+            tx_called["flag"] = True
+            return (True, 5.0, 1.0)
+
+        delivered_ovf, lat_ovf, pdr_ovf, _ = _step_queue_backlog(
+            qsim, pending, RATType.PC5, 100_000, should_not_run
+        )
+        assert delivered_ovf is False
+        assert lat_ovf == 0.0
+        assert pdr_ovf == 0.0
+        assert tx_called["flag"] is False
+        assert qsim.metrics.dropped_packets == 1

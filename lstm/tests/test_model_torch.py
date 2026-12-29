@@ -318,3 +318,131 @@ class TestFitTorch:
             clip_grad_norm=1.0,
         )
         assert len(hist["loss"]) == 2
+
+
+class TestMainTorchModelLoading:
+    """Tests for explicit --load path resolution and loading in learning/main_torch.py."""
+
+    def test_resolve_load_model_path_modes(self, tmp_path):
+        from learning.main_torch import resolve_load_model_path
+
+        # --load none -> train fresh
+        assert resolve_load_model_path("none", "lstm", "5g", str(tmp_path)) is None
+
+        # Explicit full path outside model_dir
+        custom_dir = tmp_path / "custom"
+        custom_dir.mkdir()
+        explicit = custom_dir / "lstm_5g_111.pt"
+        explicit.touch()
+        assert resolve_load_model_path(
+            str(explicit), "lstm", "5g", str(tmp_path)
+        ) == str(explicit)
+
+        # Basename inside model_dir
+        in_dir = tmp_path / "lstm_5g_222.pt"
+        in_dir.touch()
+        assert resolve_load_model_path(
+            "lstm_5g_222.pt", "lstm", "5g", str(tmp_path)
+        ) == str(in_dir)
+
+        # Default (None) -> latest matching .pt in model_dir
+        newer = tmp_path / "lstm_5g_333.pt"
+        newer.touch()
+        assert resolve_load_model_path(None, "lstm", "5g", str(tmp_path)) == str(newer)
+
+    def test_main_loads_exact_requested_checkpoint_without_history_json(
+        self, tmp_path, monkeypatch
+    ):
+        """main_torch.main() must load MODEL_PATH (not get_latest_model) and tolerate missing history JSON."""
+        from unittest.mock import patch
+        import learning.main_torch as mt
+        from learning.model_torch import build_model_torch, save_torch_model
+
+        # Create two checkpoints: older (explicitly requested) and newer
+        older = tmp_path / "lstm_pc5_100.pt"
+        newer = tmp_path / "lstm_pc5_999.pt"
+        m = build_model_torch("lstm", timesteps=10, features=4)
+        save_torch_model(m, str(older))
+        save_torch_model(m, str(newer))
+
+        # Minimal NPZ dataset
+        npz_path = tmp_path / "pc5_data.npz"
+        np.savez(
+            npz_path,
+            x_train=np.zeros((8, 10, 4), dtype=np.float32),
+            y_train=np.zeros((8, 2), dtype=np.float32),
+        )
+
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        monkeypatch.setattr(mt, "MODEL_DIR", str(tmp_path))
+        monkeypatch.setattr(mt.config, "OUTPUT_DIR", str(out_dir))
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "main_torch.py",
+                "--rat",
+                "pc5",
+                "--model",
+                "lstm",
+                "--npz",
+                str(npz_path),
+                "--load",
+                str(older),
+            ],
+        )
+
+        loaded_paths = []
+        real_load = mt.load_torch_model
+
+        def spy_load(path, *args, **kwargs):
+            loaded_paths.append(path)
+            return real_load(path, *args, **kwargs)
+
+        with patch.object(mt, "load_torch_model", side_effect=spy_load):
+            mt.main()
+
+        assert loaded_paths == [str(older)]
+
+    def test_main_rejects_mismatched_model_type_in_basename(
+        self, tmp_path, monkeypatch
+    ):
+        """Model type mismatch check must inspect basename, not parent directory names."""
+        import learning.main_torch as mt
+        from learning.model_torch import build_model_torch, save_torch_model
+
+        # Parent folder deliberately contains 'lstm', filename is 'gru_pc5_100.pt'
+        parent = tmp_path / "v2x-lstm" / "models"
+        parent.mkdir(parents=True)
+        gru_ckpt = parent / "gru_pc5_100.pt"
+        save_torch_model(
+            build_model_torch("gru", timesteps=10, features=4), str(gru_ckpt)
+        )
+
+        npz_path = tmp_path / "pc5_data.npz"
+        np.savez(
+            npz_path,
+            x_train=np.zeros((8, 10, 4), dtype=np.float32),
+            y_train=np.zeros((8, 2), dtype=np.float32),
+        )
+        monkeypatch.setattr(mt, "MODEL_DIR", str(parent))
+        monkeypatch.setattr(mt.config, "OUTPUT_DIR", str(tmp_path))
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "main_torch.py",
+                "--rat",
+                "pc5",
+                "--model",
+                "lstm",
+                "--npz",
+                str(npz_path),
+                "--load",
+                str(gru_ckpt),
+            ],
+        )
+
+        with pytest.raises(ValueError, match="does not match type 'lstm'"):
+            mt.main()

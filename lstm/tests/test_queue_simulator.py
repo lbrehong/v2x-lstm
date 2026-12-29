@@ -5,6 +5,7 @@ PHY-layer tests are in test_phy_layer.py.
 DTMC sizer tests are in test_dtmc_sizer.py.
 SimulationMetrics / TransmissionRecord tests are in test_sim_types.py.
 """
+
 import pytest
 import numpy as np
 import pandas as pd
@@ -15,6 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     import simpy
+
     SIMPY_AVAILABLE = True
 except ImportError:
     SIMPY_AVAILABLE = False
@@ -23,7 +25,7 @@ from api_types import RATType, NetworkState, RATDecision
 
 pytestmark = pytest.mark.skipif(
     not SIMPY_AVAILABLE,
-    reason="SimPy not installed. Install with: sudo apt install python3-simpy3"
+    reason="SimPy not installed. Install with: sudo apt install python3-simpy3",
 )
 
 if SIMPY_AVAILABLE:
@@ -70,15 +72,25 @@ class TestQueueSimulator:
             predicted_pdr=0.95,
             all_predictions={},
         )
-        state = NetworkState(
-            timestamp_ms=1000,
-            latitude=43.56,
-            longitude=1.47,
-        )
 
-        packet_decision = sim.decide_packet_size(decision, state)
+        packet_decision = sim.decide_packet_size(decision, current_time=1.0)
         assert packet_decision.packet_size_bytes > 0
         assert packet_decision.fragment_count == 1
+
+    def test_decide_packet_size_rejects_network_state(self):
+        """Passing NetworkState instead of float seconds must fail fast with TypeError."""
+        sim = QueueSimulator()
+        decision = RATDecision(
+            selected_rat=RATType.FiveG,
+            confidence=0.9,
+            predicted_latency_ms=15.0,
+            predicted_pdr=0.95,
+            all_predictions={},
+        )
+        state = NetworkState(timestamp_ms=1000, latitude=43.56, longitude=1.47)
+
+        with pytest.raises(TypeError, match="current_time"):
+            sim.decide_packet_size(decision, state)
 
     def test_unavailable_rat_returns_base_size(self):
         """UNAVAILABLE RAT should return base packet size."""
@@ -90,9 +102,8 @@ class TestQueueSimulator:
             predicted_pdr=0.0,
             all_predictions={},
         )
-        state = NetworkState(timestamp_ms=1000, latitude=43.56, longitude=1.47)
 
-        packet_decision = sim.decide_packet_size(decision, state)
+        packet_decision = sim.decide_packet_size(decision, current_time=1.0)
         assert packet_decision.packet_size_bytes == sim.base_packet_size
 
     def test_enable_dtmc_false_returns_base_size(self):
@@ -107,9 +118,9 @@ class TestQueueSimulator:
                 all_predictions={},
             )
             pkt = sim.decide_packet_size(decision, current_time=1.0)
-            assert pkt.packet_size_bytes == 1234, (
-                f"Expected base_packet_size=1234 for {rat}, got {pkt.packet_size_bytes}"
-            )
+            assert (
+                pkt.packet_size_bytes == 1234
+            ), f"Expected base_packet_size=1234 for {rat}, got {pkt.packet_size_bytes}"
             assert pkt.fragment_count == 1
 
     def test_pdr_trend_calculation(self):
@@ -166,7 +177,9 @@ class TestQueueSimulatorPHY:
     def test_can_enqueue_at_capacity(self):
         """Should check capacity correctly using RB-based formula."""
         sim = QueueSimulator()
-        capacity = calculate_queue_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        capacity = calculate_queue_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
 
         sim._queue_bytes[RATType.FiveG] = capacity - 1000
         assert sim.can_enqueue(1000, RATType.FiveG)
@@ -177,7 +190,9 @@ class TestQueueSimulatorPHY:
     def test_enqueue_drops_on_overflow(self):
         """Enqueue should return False and track dropped packets on overflow."""
         sim = QueueSimulator()
-        capacity = calculate_queue_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        capacity = calculate_queue_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
 
         sim._queue_bytes[RATType.FiveG] = capacity
         result = sim.enqueue(1000, RATType.FiveG)
@@ -210,7 +225,9 @@ class TestQueueSimulatorPHY:
         assert dtmc.current_size == 1024
 
         capacity = sim.get_queue_capacity()
-        queue_bytes = calculate_queue_capacity_bytes(RATType.FiveG, get_tx_interval_ms(RATType.FiveG))
+        queue_bytes = calculate_queue_capacity_bytes(
+            RATType.FiveG, get_tx_interval_ms(RATType.FiveG)
+        )
         expected = queue_bytes // 1024
         assert capacity == expected
 
@@ -231,7 +248,9 @@ class TestQueueSimulatorPHY:
         assert dtmc.current_size == 4096
 
         packet_decision = sim.decide_packet_size(decision, current_time=1.0)
-        max_phy = calculate_tx_capacity_bytes(RATType.PC5, get_tx_interval_ms(RATType.PC5))
+        max_phy = calculate_tx_capacity_bytes(
+            RATType.PC5, get_tx_interval_ms(RATType.PC5)
+        )
         assert packet_decision.packet_size_bytes <= max_phy
         assert packet_decision.packet_size_bytes == 4096
 
@@ -252,19 +271,22 @@ class TestIntegratedQueueSimulator:
     @pytest.fixture
     def sample_data(self):
         """Create sample network data for testing."""
-        return pd.DataFrame({
-            "latitude": [43.56] * 10,
-            "longitude": [1.47] * 10,
-            "selected_rat": ["5g"] * 10,
-            "pred_pdr": [0.95] * 10,
-            "pred_latency": [15.0] * 10,
-            "confidence": [0.9] * 10,
-        })
+        return pd.DataFrame(
+            {
+                "latitude": [43.56] * 10,
+                "longitude": [1.47] * 10,
+                "selected_rat": ["5g"] * 10,
+                "pred_pdr": [0.95] * 10,
+                "pred_latency": [15.0] * 10,
+                "confidence": [0.9] * 10,
+            }
+        )
 
     def test_initialization(self, sample_data):
         """Should initialize correctly."""
         sim = IntegratedQueueSimulator(network_data=sample_data)
         from config import DEFAULT_TX_INTERVAL_MS
+
         assert sim.arrival_rate_hz == 1000 / DEFAULT_TX_INTERVAL_MS
         assert sim.base_packet_size == 1024
 
@@ -314,22 +336,28 @@ class TestIntegratedQueueSimulatorPHY:
     @pytest.fixture
     def sample_data(self):
         """Create sample network data for testing."""
-        return pd.DataFrame({
-            "latitude": [43.56] * 20,
-            "longitude": [1.47] * 20,
-            "selected_rat": ["5g"] * 20,
-            "pred_pdr": [0.95] * 20,
-            "pred_latency": [15.0] * 20,
-            "confidence": [0.9] * 20,
-        })
+        return pd.DataFrame(
+            {
+                "latitude": [43.56] * 20,
+                "longitude": [1.47] * 20,
+                "selected_rat": ["5g"] * 20,
+                "pred_pdr": [0.95] * 20,
+                "pred_latency": [15.0] * 20,
+                "confidence": [0.9] * 20,
+            }
+        )
 
     def test_enforce_phy_limits_parameter(self, sample_data):
         """Should pass PHY limits parameter to inner simulator."""
-        sim = IntegratedQueueSimulator(network_data=sample_data, enforce_phy_limits=True)
+        sim = IntegratedQueueSimulator(
+            network_data=sample_data, enforce_phy_limits=True
+        )
         assert sim.enforce_phy_limits is True
         assert sim.queue_sim.enforce_phy_limits is True
 
-        sim = IntegratedQueueSimulator(network_data=sample_data, enforce_phy_limits=False)
+        sim = IntegratedQueueSimulator(
+            network_data=sample_data, enforce_phy_limits=False
+        )
         assert sim.enforce_phy_limits is False
         assert sim.queue_sim.enforce_phy_limits is False
 
@@ -407,7 +435,8 @@ class TestPerRATQueues:
         """Overflow on one RAT should not affect another."""
         sim = QueueSimulator()
         pc5_capacity = calculate_queue_capacity_bytes(
-            RATType.PC5, get_tx_interval_ms(RATType.PC5),
+            RATType.PC5,
+            get_tx_interval_ms(RATType.PC5),
         )
         sim._queue_bytes[RATType.PC5] = pc5_capacity
 
@@ -435,7 +464,9 @@ class TestPerRATQueues:
             packet_size_bytes=1000,
             actual_latency_ms=0.0,
             delivered=False,
-            network_state=NetworkState(timestamp_ms=1100, latitude=43.56, longitude=1.47),
+            network_state=NetworkState(
+                timestamp_ms=1100, latitude=43.56, longitude=1.47
+            ),
         )
         sim.update_pdr_estimate(outcome)
 
@@ -446,14 +477,16 @@ class TestPerRATQueues:
 
     def test_integrated_parallel_processing(self):
         """IntegratedQueueSimulator should produce results from multiple RATs."""
-        data = pd.DataFrame({
-            "latitude": [43.56] * 20,
-            "longitude": [1.47] * 20,
-            "selected_rat": ["5g"] * 7 + ["dsrc"] * 7 + ["pc5"] * 6,
-            "pred_pdr": [0.95] * 20,
-            "pred_latency": [15.0] * 20,
-            "confidence": [0.9] * 20,
-        })
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 20,
+                "longitude": [1.47] * 20,
+                "selected_rat": ["5g"] * 7 + ["dsrc"] * 7 + ["pc5"] * 6,
+                "pred_pdr": [0.95] * 20,
+                "pred_latency": [15.0] * 20,
+                "confidence": [0.9] * 20,
+            }
+        )
 
         sim = IntegratedQueueSimulator(network_data=data, seed=42)
         metrics = sim.run(max_packets=20)
@@ -467,14 +500,16 @@ class TestPerRATQueues:
 
     def test_per_rat_metrics_populated(self):
         """Per-RAT metrics should be populated after simulation."""
-        data = pd.DataFrame({
-            "latitude": [43.56] * 10,
-            "longitude": [1.47] * 10,
-            "selected_rat": ["5g"] * 5 + ["dsrc"] * 5,
-            "pred_pdr": [0.95] * 10,
-            "pred_latency": [15.0] * 10,
-            "confidence": [0.9] * 10,
-        })
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 10,
+                "longitude": [1.47] * 10,
+                "selected_rat": ["5g"] * 5 + ["dsrc"] * 5,
+                "pred_pdr": [0.95] * 10,
+                "pred_latency": [15.0] * 10,
+                "confidence": [0.9] * 10,
+            }
+        )
 
         sim = IntegratedQueueSimulator(network_data=data, seed=42)
         metrics = sim.run(max_packets=10)
@@ -490,7 +525,9 @@ class TestRBCapacityIntegration:
     def test_queue_simulator_uses_rb_capacity(self):
         """QueueSimulator should use RB-based capacity for queue limits."""
         sim = QueueSimulator()
-        expected_capacity = calculate_queue_capacity_bytes(RATType.PC5, get_tx_interval_ms(RATType.PC5))
+        expected_capacity = calculate_queue_capacity_bytes(
+            RATType.PC5, get_tx_interval_ms(RATType.PC5)
+        )
 
         sim._queue_bytes[RATType.PC5] = expected_capacity - 100
         assert sim.can_enqueue(100, RATType.PC5)
@@ -515,12 +552,17 @@ class TestRBCapacityIntegration:
         assert dtmc.current_size == 4096
 
         packet_decision = sim.decide_packet_size(decision, current_time=1.0)
-        max_phy = calculate_tx_capacity_bytes(RATType.PC5, get_tx_interval_ms(RATType.PC5))
+        max_phy = calculate_tx_capacity_bytes(
+            RATType.PC5, get_tx_interval_ms(RATType.PC5)
+        )
         assert packet_decision.packet_size_bytes <= max_phy
 
     def test_tx_time_calculation_consistent(self):
         """TX time should be consistent with capacity formula."""
-        from queuesim.phy_layer import calculate_subframe_capacity_bits, calculate_tx_time_ms
+        from queuesim.phy_layer import (
+            calculate_subframe_capacity_bits,
+            calculate_tx_time_ms,
+        )
 
         packet_size = 1000
         for rat in [RATType.PC5, RATType.FiveG, RATType.DSRC]:

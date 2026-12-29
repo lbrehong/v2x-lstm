@@ -10,6 +10,7 @@ Architecture:
     - Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
 
+import copy
 import os
 from typing import Optional, Dict, Tuple, List
 import numpy as np
@@ -28,8 +29,13 @@ from config import (
     OUTPUT_DIR,
     TIMESTEPS,
     TARGET_COLS,
+    LATENCY_BOUNDS,
+    MIN_SINR_5G,
+    MIN_RSRP_5G,
+    MIN_RSRP_DSRC,
     PDR_RELIABILITY_THRESHOLD,
     PDR_AVAILABILITY_THRESHOLD,
+    OPPORTUNISTIC_PDR_THRESHOLD,
     LATENCY_TIE_MARGIN_MS,
     PACKET_SIZE_BOUNDS,
     create_gps_scaler,
@@ -40,8 +46,17 @@ from config import (
 )
 from queuesim.phy_layer import compute_contention_pdr, compute_contention_latency
 from utils import get_latest_model
-from learning.model_torch import load_torch_model
+from learning.model_torch import load_torch_model, fit_torch, evaluate_torch
 from learning.data_preprocessing import preprocess_lstm_input
+
+
+def _value_or_default(value: Optional[float], default: float) -> float:
+    """Return value as float if present and not NaN, otherwise default."""
+    if value is None:
+        return default
+    if isinstance(value, (float, np.floating)) and np.isnan(value):
+        return default
+    return float(value)
 
 
 class RATSelectionAPI:
@@ -53,7 +68,7 @@ class RATSelectionAPI:
 
     Attributes:
         model_type: RNN architecture type ('lstm', 'gru', 'rnn')
-        models: Dictionary of loaded Keras models {rat: model}
+        models: Dictionary of loaded PyTorch models {rat: model}
         gps_scaler: Scaler for GPS coordinate normalization
         latency_scaler: Scaler for latency value normalization
         outcome_buffer: Buffer for transmission outcomes awaiting retraining
@@ -85,11 +100,13 @@ class RATSelectionAPI:
         # Configurable thresholds
         self.pdr_threshold = PDR_RELIABILITY_THRESHOLD
         self.pdr_availability = PDR_AVAILABILITY_THRESHOLD
+        self.opportunistic_pdr_threshold = OPPORTUNISTIC_PDR_THRESHOLD
         self.latency_margin = LATENCY_TIE_MARGIN_MS
 
         # Outcome buffer for incremental learning
         self.outcome_buffer: List[TransmissionOutcome] = []
         self.retrain_interval = 500
+        self.min_retrain_samples = 50
 
         # Opportunistic: previous RAT for sticky policy
         self._previous_rat: RATType = RATType.FiveG
@@ -130,10 +147,10 @@ class RATSelectionAPI:
 
         if rat == "5g":
             # Features: lat, lon, latency, sinr, rsrp, pdr
-            latency = state.fiveg_latency_ms or 0.0
-            sinr = state.fiveg_sinr or 0.0
-            rsrp = state.fiveg_rsrp or 0.0
-            pdr = state.fiveg_pdr or 0.0
+            latency = _value_or_default(state.fiveg_latency_ms, LATENCY_BOUNDS["5g"][1])
+            sinr = _value_or_default(state.fiveg_sinr, MIN_SINR_5G)
+            rsrp = _value_or_default(state.fiveg_rsrp, MIN_RSRP_5G)
+            pdr = float(np.clip(_value_or_default(state.fiveg_pdr, 0.0), 0.0, 1.0))
             latency_norm = lat_scaler.transform([[latency]])[0][0]
             sinr_norm = self.sinr_5g_scaler.transform([[sinr]])[0][0]
             rsrp_norm = self.rsrp_5g_scaler.transform([[rsrp]])[0][0]
@@ -143,17 +160,19 @@ class RATSelectionAPI:
 
         elif rat == "pc5":
             # Features: lat, lon, latency, pdr
-            latency = state.pc5_latency_ms or 0.0
-            pdr = state.pc5_pdr or 0.0
+            latency = _value_or_default(state.pc5_latency_ms, LATENCY_BOUNDS["pc5"][1])
+            pdr = float(np.clip(_value_or_default(state.pc5_pdr, 0.0), 0.0, 1.0))
             latency_norm = lat_scaler.transform([[latency]])[0][0]
             return np.array([lat_lon[0], lat_lon[1], latency_norm, pdr])
 
         elif rat == "dsrc":
             # Features: lat, lon, rsrp_1, rsrp_2, latency, pdr
-            rsrp_1 = state.dsrc_rsrp_1 or 0.0
-            rsrp_2 = state.dsrc_rsrp_2 or 0.0
-            latency = state.dsrc_latency_ms or 0.0
-            pdr = state.dsrc_pdr or 0.0
+            rsrp_1 = _value_or_default(state.dsrc_rsrp_1, MIN_RSRP_DSRC)
+            rsrp_2 = _value_or_default(state.dsrc_rsrp_2, MIN_RSRP_DSRC)
+            latency = _value_or_default(
+                state.dsrc_latency_ms, LATENCY_BOUNDS["dsrc"][1]
+            )
+            pdr = float(np.clip(_value_or_default(state.dsrc_pdr, 0.0), 0.0, 1.0))
             latency_norm = lat_scaler.transform([[latency]])[0][0]
             rsrp_1_norm = self.rsrp_dsrc_scaler.transform([[rsrp_1]])[0][0]
             rsrp_2_norm = self.rsrp_dsrc_scaler.transform([[rsrp_2]])[0][0]
@@ -434,10 +453,16 @@ class RATSelectionAPI:
                     (opt for opt in options if opt[0] == RATType.FiveG),
                     None,
                 )
-                if fiveg_opt:
+                fiveg_util = contention_context.get(RATType.FiveG, (0, 0.0))[1]
+                fiveg_viable = (
+                    fiveg_opt is not None
+                    and fiveg_util <= 1.0
+                    and (fiveg_opt[3] is None or fiveg_opt[3] >= self.pdr_availability)
+                )
+                if fiveg_viable:
                     selected_rat = RATType.FiveG
                 else:
-                    # No 5G model loaded — fall through to generic fallback
+                    # 5G missing, unavailable, or overloaded — fall through to generic fallback
                     keep = [
                         opt
                         for opt in options
@@ -520,10 +545,11 @@ class RATSelectionAPI:
         from rat_selection.py.
 
         Algorithm:
-            1. Filter RATs with actual PDR > 5%
+            1. Filter RATs with actual PDR > opportunistic_pdr_threshold
+               (default: config.OPPORTUNISTIC_PDR_THRESHOLD)
             2. If on 5G and V2X available, switch to lowest latency
             3. Sticky: stay on current RAT if still viable
-            4. Fall back to 5G
+            4. Fall back to 5G if viable, else lowest-latency viable RAT
 
         Args:
             state: Current network state with measurements
@@ -538,8 +564,8 @@ class RATSelectionAPI:
             ("pc5", RATType.PC5, state.pc5_latency_ms, state.pc5_pdr),
             ("5g", RATType.FiveG, state.fiveg_latency_ms, state.fiveg_pdr),
         ]:
-            latency = lat_val if lat_val is not None else 0.0
-            pdr = pdr_val if pdr_val is not None else 0.0
+            latency = _value_or_default(lat_val, float("inf"))
+            pdr = _value_or_default(pdr_val, 0.0)
             options.append((rat_str, rat_enum, latency, pdr))
 
         # Build all_predictions dict with actual values (not model predictions)
@@ -547,8 +573,8 @@ class RATSelectionAPI:
             opt[1]: (opt[2], opt[3]) for opt in options
         }
 
-        # Filter by PDR > 50%
-        valid_options = [opt for opt in options if opt[3] > 0.5]
+        threshold = self.opportunistic_pdr_threshold
+        valid_options = [opt for opt in options if opt[3] > threshold]
 
         if not valid_options:
             # Try any with PDR > 0
@@ -557,11 +583,7 @@ class RATSelectionAPI:
                 best = min(keep, key=lambda x: x[2])
                 selected_rat = best[1]
             else:
-                fiveg = next((opt for opt in options if opt[0] == "5g"), None)
-                if fiveg and (fiveg[3] or 0.0) > self.pdr_availability:
-                    selected_rat = RATType.FiveG
-                else:
-                    selected_rat = RATType.UNAVAILABLE
+                selected_rat = RATType.UNAVAILABLE
         elif len(valid_options) == 1 and valid_options[0][0] == "5g":
             selected_rat = RATType.FiveG
         elif self._previous_rat == RATType.FiveG and any(
@@ -575,10 +597,11 @@ class RATSelectionAPI:
             selected_rat = self._previous_rat
         else:
             fiveg = next((opt for opt in options if opt[0] == "5g"), None)
-            if fiveg and (fiveg[3] or 0.0) > self.pdr_availability:
+            if fiveg and fiveg[3] > threshold:
                 selected_rat = RATType.FiveG
             else:
-                selected_rat = RATType.UNAVAILABLE
+                best = min(valid_options, key=lambda x: x[2])
+                selected_rat = best[1]
 
         self._previous_rat = selected_rat
 
@@ -613,8 +636,12 @@ class RATSelectionAPI:
             self.outcome_buffer = []
 
     def _retrain_models(self) -> None:
-        """Trigger model retraining with buffered outcomes."""
-        # Group outcomes by RAT
+        """Trigger causal PyTorch online retraining with buffered outcomes.
+
+        Builds strictly causal sliding windows ``[t - TIMESTEPS : t] -> y(t)``
+        per RAT, runs 1 epoch of ``fit_torch(..., clip_grad_norm=1.0)``, and
+        rolls back weights if post-update loss spikes by more than 2x.
+        """
         outcomes_by_rat: Dict[str, List[TransmissionOutcome]] = {
             "dsrc": [],
             "pc5": [],
@@ -625,20 +652,78 @@ class RATSelectionAPI:
             if rat_str in outcomes_by_rat:
                 outcomes_by_rat[rat_str].append(outcome)
 
-        # Retrain each RAT model if enough data
+        min_samples = max(self.min_retrain_samples, TIMESTEPS + 2)
         for rat, outcomes in outcomes_by_rat.items():
-            if len(outcomes) < 50 or rat not in self.models:
+            if len(outcomes) < min_samples or rat not in self.models:
                 continue
 
-            print(f"Retraining {self.model_type}_{rat} with {len(outcomes)} samples")
-            # Note: Full retraining implementation would convert outcomes to
-            # training data and call incremental_train. This is a placeholder.
+            model = self.models[rat]
+            lat_scaler = self.latency_scalers.get(rat, self.latency_scaler)
+            rat_enum = RATType.from_string(rat)
+
+            features_seq = np.array(
+                [self._state_to_features(o.network_state, rat) for o in outcomes],
+                dtype=np.float32,
+            )
+
+            # Strictly causal windows: features[i : i + TIMESTEPS] -> target at i + TIMESTEPS
+            n_windows = len(outcomes) - TIMESTEPS
+            x_windows = np.array(
+                [features_seq[i : i + TIMESTEPS] for i in range(n_windows)],
+                dtype=np.float32,
+            )
+            y_lat = np.empty(n_windows, dtype=np.float32)
+            y_pdr = np.empty(n_windows, dtype=np.float32)
+            for i in range(n_windows):
+                target_outcome = outcomes[i + TIMESTEPS]
+                lat_val = _value_or_default(
+                    target_outcome.actual_latency_ms,
+                    LATENCY_BOUNDS[rat][1],
+                )
+                y_lat[i] = lat_scaler.transform([[lat_val]])[0][0]
+                obs_pdr = self._get_actual_pdr(target_outcome.network_state, rat_enum)
+                if obs_pdr is not None and not (
+                    isinstance(obs_pdr, (float, np.floating)) and np.isnan(obs_pdr)
+                ):
+                    y_pdr[i] = float(np.clip(obs_pdr, 0.0, 1.0))
+                else:
+                    y_pdr[i] = 1.0 if target_outcome.delivered else 0.0
+
+            y_dict = {"latency_ms": y_lat, "pdr": y_pdr}
+            weights_before = copy.deepcopy(model.state_dict())
+            eval_before = evaluate_torch(model, x_windows, y_dict, batch_size=32)
+            loss_before = eval_before["loss"]
+
+            print(
+                f"Retraining {self.model_type}_{rat} with {n_windows} causal windows "
+                f"(from {len(outcomes)} outcomes)"
+            )
+            fit_torch(
+                model,
+                x_windows,
+                y_dict,
+                epochs=1,
+                batch_size=32,
+                validation_split=0.15,
+                verbose=0,
+                clip_grad_norm=1.0,
+            )
+
+            eval_after = evaluate_torch(model, x_windows, y_dict, batch_size=32)
+            loss_after = eval_after["loss"]
+            if loss_before > 0 and loss_after > loss_before * 2.0:
+                model.load_state_dict(weights_before)
+                print(
+                    f"  WARNING: Rolled back {self.model_type}_{rat}: "
+                    f"loss spiked {loss_before:.5f} -> {loss_after:.5f} (>2.0x)"
+                )
 
     def set_thresholds(
         self,
         pdr_reliability: Optional[float] = None,
         pdr_availability: Optional[float] = None,
         latency_tie_margin_ms: Optional[float] = None,
+        opportunistic_pdr: Optional[float] = None,
     ) -> None:
         """
         Update selection thresholds dynamically.
@@ -647,6 +732,7 @@ class RATSelectionAPI:
             pdr_reliability: Minimum PDR for reliable transmission
             pdr_availability: Minimum PDR to consider RAT available
             latency_tie_margin_ms: Latency difference to trigger tie-breaking
+            opportunistic_pdr: Minimum observed PDR for opportunistic selection
         """
         if pdr_reliability is not None:
             self.pdr_threshold = pdr_reliability
@@ -654,6 +740,8 @@ class RATSelectionAPI:
             self.pdr_availability = pdr_availability
         if latency_tie_margin_ms is not None:
             self.latency_margin = latency_tie_margin_ms
+        if opportunistic_pdr is not None:
+            self.opportunistic_pdr_threshold = opportunistic_pdr
 
     def reset_history(self) -> None:
         """Reset sequence history for all RATs."""
@@ -712,7 +800,10 @@ class JointController:
         # Get packet size decision if simulator available
         packet_decision = None
         if self.queue_sim is not None:
-            packet_decision = self.queue_sim.decide_packet_size(rat_decision, state)
+            current_time = state.timestamp_ms / 1000.0
+            packet_decision = self.queue_sim.decide_packet_size(
+                rat_decision, current_time
+            )
 
         return rat_decision, packet_decision
 
