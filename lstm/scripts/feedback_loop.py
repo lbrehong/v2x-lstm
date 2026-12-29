@@ -30,7 +30,6 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
-import copy
 import random
 import time
 from collections import Counter, deque
@@ -349,8 +348,10 @@ def _retrain_model(
     """
     model = api.models[rat_str]
 
-    # Save weights for potential rollback
-    weights_before = copy.deepcopy(model.state_dict())
+    # Save weights for potential rollback (CPU clone for device portability)
+    weights_before = {
+        k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+    }
 
     # Evaluate loss before retraining
     y_dict = {"latency_ms": y_latency, "pdr": y_pdr}
@@ -459,6 +460,7 @@ def run_feedback_loop(
     sim_tx_interval_ms: Optional[int] = None,
     enable_dtmc: bool = True,
     enable_pqos: bool = True,
+    device: str = "cpu",
 ):
     if seed is not None:
         random.seed(seed)
@@ -472,7 +474,7 @@ def run_feedback_loop(
     print(f"Loaded {len(df)} rows from {input_csv}")
 
     # Initialise components
-    api = RATSelectionAPI(model_type=model_type)
+    api = RATSelectionAPI(model_type=model_type, device=device)
     qsim = QueueSimulator(
         base_packet_size=base_packet_size,
         correction_exponent=correction_exponent,
@@ -850,6 +852,7 @@ def run_multi_vehicle_loop(
     enable_dtmc: bool = True,
     enable_pqos: bool = True,
     run_variants: bool = True,
+    device: str = "cpu",
 ):
     """Run multi-vehicle platoon simulation with optional contention mitigation.
 
@@ -892,7 +895,7 @@ def run_multi_vehicle_loop(
     print(f"Simulating {num_vehicles} vehicles\n")
 
     # Shared components
-    api = RATSelectionAPI(model_type=model_type)
+    api = RATSelectionAPI(model_type=model_type, device=device)
     latency_scalers = {rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")}
 
     # Per-vehicle components
@@ -1611,6 +1614,7 @@ def run_multi_vehicle_loop(
                 enable_dtmc=d_flag,
                 enable_pqos=p_flag,
                 run_variants=False,
+                device=device,
             )
 
     return summary
@@ -1664,6 +1668,12 @@ def main():
         action="store_true",
         help="Disable pQoS model inference (opportunistic baseline)",
     )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="cpu",
+        help="PyTorch device for feedback loop models (default: cpu)",
+    )
     args = parser.parse_args()
 
     if args.num_vehicles > 1:
@@ -1678,6 +1688,7 @@ def main():
             sim_tx_interval_ms=args.tx_interval,
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
+            device=args.device,
         )
     else:
         run_feedback_loop(
@@ -1690,6 +1701,7 @@ def main():
             sim_tx_interval_ms=args.tx_interval,
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
+            device=args.device,
         )
 
 

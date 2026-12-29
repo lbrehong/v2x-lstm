@@ -10,7 +10,6 @@ Architecture:
     - Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
 
-import copy
 import os
 from typing import Optional, Dict, Tuple, List
 import numpy as np
@@ -77,16 +76,24 @@ class RATSelectionAPI:
         latency_margin: Latency tie-breaking margin in ms
     """
 
-    def __init__(self, model_type: str = "lstm", model_dir: str = MODEL_DIR):
+    def __init__(
+        self,
+        model_type: str = "lstm",
+        model_dir: str = MODEL_DIR,
+        device: str = "cpu",
+    ):
         """
         Initialize the RAT Selection API.
 
         Args:
             model_type: RNN model architecture ('lstm', 'gru', 'rnn')
             model_dir: Directory containing saved model files
+            device: PyTorch device for loaded models (default: 'cpu' for low-latency
+                single-sample inference; pass 'auto', 'cuda', or 'mps' to override)
         """
         self.model_type = model_type
         self.model_dir = model_dir
+        self.device = device
         self.models: Dict[str, object] = {}
         self.gps_scaler = create_gps_scaler()
         self.latency_scaler = create_latency_scaler()  # global fallback
@@ -126,7 +133,7 @@ class RATSelectionAPI:
         for rat in ["dsrc", "pc5", "5g"]:
             model_path = get_latest_model(self.model_type, rat, self.model_dir)
             if model_path:
-                self.models[rat] = load_torch_model(model_path)
+                self.models[rat] = load_torch_model(model_path, device=self.device)
                 print(f"Loaded {self.model_type} model for {rat}")
             else:
                 print(f"Warning: No model found for {self.model_type}_{rat}")
@@ -690,7 +697,9 @@ class RATSelectionAPI:
                     y_pdr[i] = 1.0 if target_outcome.delivered else 0.0
 
             y_dict = {"latency_ms": y_lat, "pdr": y_pdr}
-            weights_before = copy.deepcopy(model.state_dict())
+            weights_before = {
+                k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+            }
             eval_before = evaluate_torch(model, x_windows, y_dict, batch_size=32)
             loss_before = eval_before["loss"]
 

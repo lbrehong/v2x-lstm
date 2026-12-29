@@ -112,6 +112,18 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=0,
         help="Training epochs (default: 100 from config)",
     )
+    model.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="PyTorch device for training & selection: auto (cuda->mps->cpu), cpu, cuda, mps (default: auto)",
+    )
+    model.add_argument(
+        "--feedback_device",
+        type=str,
+        default="cpu",
+        help="PyTorch device for feedback loop inference/retraining (default: cpu)",
+    )
 
     fb = p.add_argument_group("Feedback loop options")
     fb.add_argument(
@@ -299,7 +311,11 @@ def stage_train(args) -> None:
         prepare_data,
         train_single_model_torch,
     )
-    from learning.model_torch import automatic_train_torch, load_torch_model
+    from learning.model_torch import (
+        automatic_train_torch,
+        load_torch_model,
+        resolve_torch_device,
+    )
     from config import (
         TIMESTEPS,
         EPOCHS,
@@ -310,6 +326,9 @@ def stage_train(args) -> None:
         OUTPUT_DIR,
     )
     from utils import find_files_with_string, get_latest_model, ensure_dir_exists
+
+    target_device = resolve_torch_device(args.device)
+    print(f"PyTorch training device: {target_device} (requested: {args.device})")
 
     if args.seed is not None:
         from learning.seed import set_torch_seed
@@ -405,8 +424,8 @@ def stage_train(args) -> None:
                 )
 
             print(f"Loading existing {MODEL_TYPE} model for {rat}...")
-            model = load_torch_model(model_path)
-            print(f"{MODEL_TYPE.upper()} model loaded: {model_path}")
+            model = load_torch_model(model_path, device=target_device)
+            print(f"{MODEL_TYPE.upper()} model loaded: {model_path} ({target_device})")
         else:
             if not do_load:
                 print(f"No model specified, building new {MODEL_TYPE} model...")
@@ -414,7 +433,14 @@ def stage_train(args) -> None:
                 print(f"No existing model found, building new {MODEL_TYPE} model...")
 
             model, history = train_single_model_torch(
-                MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, rat, epochs
+                MODEL_TYPE,
+                TIMESTEPS,
+                FEATURES,
+                X_train,
+                y_train_dict,
+                rat,
+                epochs,
+                device=target_device,
             )
 
             with open(
@@ -461,15 +487,18 @@ def stage_selection(args) -> None:
         select_best_rat,
         opportunistic_best_rat,
     )
-    from learning.model_torch import load_torch_model
+    from learning.model_torch import load_torch_model, resolve_torch_device
     from config import RATS, MODELS
     from utils import get_latest_model
 
     INPUT = args.data
     MODEL_TYPE = args.model
     model_types = MODELS if MODEL_TYPE == "all" else [MODEL_TYPE]
+    target_device = resolve_torch_device(args.device)
 
-    print(f"_ Processing all input CSVs with model type(s): {model_types}")
+    print(
+        f"_ Processing all input CSVs with model type(s): {model_types} (device: {target_device})"
+    )
 
     # Build super_merged from matched CSVs
     print("_ Merging into the super-CSV.")
@@ -482,7 +511,7 @@ def stage_selection(args) -> None:
             if model_path is None:
                 print(f"  Warning: no {mt} model found for {rat}, skipping")
                 continue
-            model_f = load_torch_model(model_path)
+            model_f = load_torch_model(model_path, device=target_device)
             latency, pdr = get_predictions(model_f, rat, super_df)
             super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
             super_df[f"pred_pdr_{rat}_{mt}"] = pdr
@@ -527,6 +556,7 @@ def stage_feedback(args, merged_csv: str) -> None:
             sim_tx_interval_ms=args.tx_interval,
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
+            device=args.feedback_device,
         )
     else:
         banner("Stage 5: Feedback loop (single vehicle)")
@@ -542,6 +572,7 @@ def stage_feedback(args, merged_csv: str) -> None:
             sim_tx_interval_ms=args.tx_interval,
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
+            device=args.feedback_device,
         )
 
 

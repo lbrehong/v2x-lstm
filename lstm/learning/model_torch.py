@@ -34,8 +34,6 @@ run, build the TF model with a seed and transplant its weights via
 learning.weight_transfer before training the PyTorch model.
 """
 
-import copy
-
 import numpy as np
 import torch
 import torch.nn as nn
@@ -173,7 +171,39 @@ def evaluate_torch(model, X, y_dict, batch_size=32):
     }
 
 
-def build_model_torch(model_type, timesteps, features):
+def resolve_torch_device(device=None) -> torch.device:
+    """Resolve a device specification ('auto', 'cuda', 'mps', 'cpu', or torch.device).
+
+    Auto-selection order: cuda -> mps -> cpu.
+    Raises ValueError if an explicitly requested accelerator is unavailable.
+    """
+    if device is None or (isinstance(device, str) and device.lower() == "auto"):
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    target = torch.device(device)
+    if target.type == "cuda":
+        if not torch.cuda.is_available():
+            raise ValueError(
+                "Requested CUDA device, but torch.cuda.is_available() is False."
+            )
+        if target.index is not None and target.index >= torch.cuda.device_count():
+            raise ValueError(
+                f"CUDA device index {target.index} out of range "
+                f"(available: {torch.cuda.device_count()})."
+            )
+    elif target.type == "mps":
+        if not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
+            raise ValueError(
+                "Requested MPS device, but torch.backends.mps.is_available() is False."
+            )
+    return target
+
+
+def build_model_torch(model_type, timesteps, features, device="cpu"):
     """
     Build a dual-output RNN model with an attached Adam optimizer.
 
@@ -181,12 +211,16 @@ def build_model_torch(model_type, timesteps, features):
         model_type: Type of RNN layer ('lstm', 'gru', 'rnn')
         timesteps: Number of input timesteps
         features: Number of input features
+        device: Target PyTorch device ('cpu', 'auto', 'cuda', 'mps', or torch.device).
+            Defaults to 'cpu' for backwards compatibility with direct callers/tests;
+            CLI entry points pass 'auto' (cuda -> mps -> cpu).
 
     Returns:
-        RATPredictor instance with `.optimizer` attached (mirrors the
+        RATPredictor instance on `device` with `.optimizer` attached (mirrors the
         compiled Keras model owning its optimizer)
     """
-    model = RATPredictor(model_type, timesteps, features)
+    target_device = resolve_torch_device(device)
+    model = RATPredictor(model_type, timesteps, features).to(target_device)
     model.optimizer = torch.optim.Adam(
         model.parameters(), lr=0.001, betas=(0.9, 0.999), eps=1e-7
     )
@@ -236,13 +270,18 @@ class EarlyStopping:
             return
 
         if self.restore_best_weights and self.best_weights is None:
-            self.best_weights = copy.deepcopy(self.model.state_dict())
+            self.best_weights = {
+                k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()
+            }
 
         if current < self.best - self.min_delta:
             self.best = current
             self.wait = 0
             if self.restore_best_weights:
-                self.best_weights = copy.deepcopy(self.model.state_dict())
+                self.best_weights = {
+                    k: v.detach().cpu().clone()
+                    for k, v in self.model.state_dict().items()
+                }
         else:
             self.wait += 1
             if self.wait >= self.patience:
@@ -354,6 +393,18 @@ def fit_torch(
     )
     n_samples = len(X_tr)
 
+    # Pre-stage training/validation tensors on target device once to avoid
+    # per-batch host-to-device copies and GPU synchronization stalls.
+    X_tr_t = torch.from_numpy(np.ascontiguousarray(X_tr)).to(device)
+    y_tr_lat_t = torch.from_numpy(np.ascontiguousarray(y_tr_lat)).to(device)
+    y_tr_pdr_t = torch.from_numpy(np.ascontiguousarray(y_tr_pdr)).to(device)
+
+    has_val = X_val is not None and len(X_val) > 0
+    if has_val:
+        X_val_t = torch.from_numpy(np.ascontiguousarray(X_val)).to(device)
+        y_val_lat_t = torch.from_numpy(np.ascontiguousarray(y_val_lat)).to(device)
+        y_val_pdr_t = torch.from_numpy(np.ascontiguousarray(y_val_pdr)).to(device)
+
     for cb in callbacks:
         if hasattr(cb, "set_model"):
             cb.set_model(model)
@@ -373,14 +424,20 @@ def fit_torch(
         perm = np.random.permutation(n_samples)
         # pour le shuflle qui le comportement par défaut de keras
         #  permutation aléatoire complète des indices du train set, recalculée à chaque epoch
+        perm_t = torch.from_numpy(perm).to(device=device, dtype=torch.long)
         model.train()
-        batch_losses, lat_losses, pdr_losses, lat_rmses, pdr_rmses = [], [], [], [], []
+        loss_sum = torch.zeros((), device=device)
+        lat_loss_sum = torch.zeros((), device=device)
+        pdr_loss_sum = torch.zeros((), device=device)
+        lat_rmse_sum = torch.zeros((), device=device)
+        pdr_rmse_sum = torch.zeros((), device=device)
+        n_train_batches = 0
 
         for start in range(0, n_samples, batch_size):
-            idx = perm[start : start + batch_size]
-            xb = torch.from_numpy(X_tr[idx]).to(device)
-            yb_lat = torch.from_numpy(y_tr_lat[idx]).to(device)
-            yb_pdr = torch.from_numpy(y_tr_pdr[idx]).to(device)
+            idx = perm_t[start : start + batch_size]
+            xb = X_tr_t.index_select(0, idx)
+            yb_lat = y_tr_lat_t.index_select(0, idx)
+            yb_pdr = y_tr_pdr_t.index_select(0, idx)
 
             model.optimizer.zero_grad()
             pred_lat, pred_pdr = model(xb)
@@ -392,50 +449,53 @@ def fit_torch(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), clip_grad_norm)
             model.optimizer.step()
 
-            batch_losses.append(loss.item())
-            lat_losses.append(loss_lat.item())
-            pdr_losses.append(loss_pdr.item())
-            lat_rmses.append(rmse_torch(pred_lat.detach(), yb_lat).item())
-            pdr_rmses.append(rmse_torch(pred_pdr.detach(), yb_pdr).item())
+            loss_sum = loss_sum + loss.detach()
+            lat_loss_sum = lat_loss_sum + loss_lat.detach()
+            pdr_loss_sum = pdr_loss_sum + loss_pdr.detach()
+            lat_rmse_sum = lat_rmse_sum + rmse_torch(pred_lat.detach(), yb_lat)
+            pdr_rmse_sum = pdr_rmse_sum + rmse_torch(pred_pdr.detach(), yb_pdr)
+            n_train_batches += 1
 
+        inv_tr = 1.0 / max(n_train_batches, 1)
         logs = {
-            "loss": float(np.mean(batch_losses)),
-            "latency_ms_loss": float(np.mean(lat_losses)),
-            "pdr_loss": float(np.mean(pdr_losses)),
-            "latency_ms_rmse": float(np.mean(lat_rmses)),
-            "pdr_rmse": float(np.mean(pdr_rmses)),
+            "loss": float((loss_sum * inv_tr).item()),
+            "latency_ms_loss": float((lat_loss_sum * inv_tr).item()),
+            "pdr_loss": float((pdr_loss_sum * inv_tr).item()),
+            "latency_ms_rmse": float((lat_rmse_sum * inv_tr).item()),
+            "pdr_rmse": float((pdr_rmse_sum * inv_tr).item()),
         }
 
-        if X_val is not None and len(X_val) > 0:
+        if has_val:
             model.eval()
-            val_lat_losses, val_pdr_losses, val_lat_rmses, val_pdr_rmses = (
-                [],
-                [],
-                [],
-                [],
-            )
+            val_lat_loss_sum = torch.zeros((), device=device)
+            val_pdr_loss_sum = torch.zeros((), device=device)
+            val_lat_rmse_sum = torch.zeros((), device=device)
+            val_pdr_rmse_sum = torch.zeros((), device=device)
+            n_val_batches = 0
             with torch.no_grad():
-                for start in range(0, len(X_val), batch_size):
-                    xb = torch.from_numpy(X_val[start : start + batch_size]).to(device)
-                    yb_lat = torch.from_numpy(y_val_lat[start : start + batch_size]).to(
-                        device
-                    )
-                    yb_pdr = torch.from_numpy(y_val_pdr[start : start + batch_size]).to(
-                        device
-                    )
+                for start in range(0, len(X_val_t), batch_size):
+                    xb = X_val_t[start : start + batch_size]
+                    yb_lat = y_val_lat_t[start : start + batch_size]
+                    yb_pdr = y_val_pdr_t[start : start + batch_size]
                     pred_lat, pred_pdr = model(xb)
-                    val_lat_losses.append(torch.mean((pred_lat - yb_lat) ** 2).item())
-                    val_pdr_losses.append(torch.mean((pred_pdr - yb_pdr) ** 2).item())
-                    val_lat_rmses.append(rmse_torch(pred_lat, yb_lat).item())
-                    val_pdr_rmses.append(rmse_torch(pred_pdr, yb_pdr).item())
+                    val_lat_loss_sum = val_lat_loss_sum + torch.mean(
+                        (pred_lat - yb_lat) ** 2
+                    )
+                    val_pdr_loss_sum = val_pdr_loss_sum + torch.mean(
+                        (pred_pdr - yb_pdr) ** 2
+                    )
+                    val_lat_rmse_sum = val_lat_rmse_sum + rmse_torch(pred_lat, yb_lat)
+                    val_pdr_rmse_sum = val_pdr_rmse_sum + rmse_torch(pred_pdr, yb_pdr)
+                    n_val_batches += 1
 
-            logs["val_latency_ms_loss"] = float(np.mean(val_lat_losses))
-            logs["val_pdr_loss"] = float(np.mean(val_pdr_losses))
+            inv_val = 1.0 / max(n_val_batches, 1)
+            logs["val_latency_ms_loss"] = float((val_lat_loss_sum * inv_val).item())
+            logs["val_pdr_loss"] = float((val_pdr_loss_sum * inv_val).item())
             logs["val_loss"] = (
                 1.0 * logs["val_latency_ms_loss"] + 1.5 * logs["val_pdr_loss"]
             )
-            logs["val_latency_ms_rmse"] = float(np.mean(val_lat_rmses))
-            logs["val_pdr_rmse"] = float(np.mean(val_pdr_rmses))
+            logs["val_latency_ms_rmse"] = float((val_lat_rmse_sum * inv_val).item())
+            logs["val_pdr_rmse"] = float((val_pdr_rmse_sum * inv_val).item())
 
         _record(logs)
 
@@ -700,25 +760,43 @@ def automatic_train_torch(
 
 
 def save_torch_model(model, path):
-    """Save model architecture metadata + weights (not a full pickle of the module)."""
+    """Save model architecture metadata + CPU-portable weights (not a full pickle of the module)."""
     torch.save(
         {
             "model_type": model.model_type,
             "timesteps": model.timesteps,
             "features": model.features,
-            "state_dict": model.state_dict(),
+            "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         },
         path,
     )
 
 
-def load_torch_model(path, map_location="cpu"):
-    """Reconstruct a RATPredictor from a checkpoint saved by save_torch_model."""
-    checkpoint = torch.load(path, map_location=map_location, weights_only=False)
+def load_torch_model(path, map_location="cpu", device=None):
+    """Reconstruct a RATPredictor from a checkpoint saved by save_torch_model.
+
+    Args:
+        path: Path to the ``.pt`` checkpoint file.
+        map_location: Legacy ``torch.load`` map_location (default: ``'cpu'``).
+        device: Optional target PyTorch device (``'auto'``, ``'cpu'``, ``'cuda'``,
+            ``'mps'``, or ``torch.device``). When set, checkpoint tensors are loaded
+            on CPU and the reconstructed model is moved to ``resolve_torch_device(device)``
+            before attaching its optimizer.
+    """
+    load_loc = "cpu" if device is not None else map_location
+    checkpoint = torch.load(path, map_location=load_loc, weights_only=False)
+    if device is not None:
+        target_device = resolve_torch_device(device)
+    elif isinstance(map_location, (str, torch.device)):
+        target_device = resolve_torch_device(map_location)
+    else:
+        target_device = torch.device("cpu")
+
     model = RATPredictor(
         checkpoint["model_type"], checkpoint["timesteps"], checkpoint["features"]
     )
     model.load_state_dict(checkpoint["state_dict"])
+    model.to(target_device)
     model.optimizer = torch.optim.Adam(
         model.parameters(), lr=0.001, betas=(0.9, 0.999), eps=1e-7
     )

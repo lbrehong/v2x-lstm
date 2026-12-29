@@ -23,15 +23,23 @@ Usage:
     python -m run_batch --train_data /path/to/full --infer_data /path/to/full_new \
         --models lstm --vehicles 1 5 20
 """
+
 import argparse
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
+_PROJECT_DIR = Path(__file__).resolve().parent
+if str(_PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_DIR))
+
+from config import PDR_CORRECTION_EXPONENT
+
 # Default vehicle counts for the sweep
 DEFAULT_VEHICLES = [1, 2, 5, 10, 20, 50, 100]
 DEFAULT_MODELS = ["lstm", "gru", "rnn"]
+DEFAULT_RATS = ["5g", "pc5", "dsrc"]
 
 
 def parse_args() -> argparse.Namespace:
@@ -41,43 +49,99 @@ def parse_args() -> argparse.Namespace:
     )
 
     data = p.add_argument_group("Data sources")
-    data.add_argument("--raw_data", default="",
-                      help="Raw log folder (triggers trimming before training)")
-    data.add_argument("--train_data", default="",
-                      help="Trimmed CSV folder for training")
-    data.add_argument("--infer_data", default="",
-                      help="Trimmed CSV folder for inference/feedback "
-                           "(defaults to --train_data if omitted)")
-    data.add_argument("--npz", default="",
-                      help="Preprocessed NPZ archive (training)")
-    data.add_argument("--merged_csv", default="",
-                      help="Pre-built super_merged CSV (skip selection)")
+    data.add_argument(
+        "--raw_data",
+        default="",
+        help="Raw log folder (triggers trimming before training)",
+    )
+    data.add_argument(
+        "--train_data", default="", help="Trimmed CSV folder for training"
+    )
+    data.add_argument(
+        "--infer_data",
+        default="",
+        help="Trimmed CSV folder for inference/feedback "
+        "(defaults to --train_data if omitted)",
+    )
+    data.add_argument("--npz", default="", help="Preprocessed NPZ archive (training)")
+    data.add_argument(
+        "--merged_csv", default="", help="Pre-built super_merged CSV (skip selection)"
+    )
 
     sweep = p.add_argument_group("Sweep parameters")
-    sweep.add_argument("--models", nargs="+", default=DEFAULT_MODELS,
-                       choices=["lstm", "gru", "rnn"],
-                       help=f"Model architectures (default: {DEFAULT_MODELS})")
-    sweep.add_argument("--vehicles", nargs="+", type=int,
-                       default=DEFAULT_VEHICLES,
-                       help=f"Vehicle counts to sweep (default: {DEFAULT_VEHICLES})")
-    sweep.add_argument("--seed", type=int, default=42,
-                       help="Random seed (default: 42)")
+    sweep.add_argument(
+        "--models",
+        nargs="+",
+        default=DEFAULT_MODELS,
+        choices=["lstm", "gru", "rnn"],
+        help=f"Model architectures (default: {DEFAULT_MODELS})",
+    )
+    sweep.add_argument(
+        "--rats",
+        nargs="+",
+        default=DEFAULT_RATS,
+        choices=["5g", "pc5", "dsrc"],
+        help=f"RATs to train (default: {DEFAULT_RATS})",
+    )
+    sweep.add_argument(
+        "--vehicles",
+        nargs="+",
+        type=int,
+        default=DEFAULT_VEHICLES,
+        help=f"Vehicle counts to sweep (default: {DEFAULT_VEHICLES})",
+    )
+    sweep.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
 
     opts = p.add_argument_group("Pipeline options")
-    opts.add_argument("--epochs", type=int, default=0,
-                      help="Training epochs (0 = use config default)")
-    opts.add_argument("--retrain_interval", type=int, default=500,
-                      help="Feedback retraining interval (default: 500)")
-    opts.add_argument("--base_packet_size", type=int, default=1024,
-                      help="Base packet size in bytes (default: 1024)")
-    opts.add_argument("--correction_exp", type=float, default=0.8,
-                      help="PDR correction exponent (default: 0.8)")
-    opts.add_argument("--tx_interval", type=int, default=None,
-                      help="Override TX interval in ms for all RATs (default: per-RAT from config)")
-    opts.add_argument("--no-dtmc", action="store_true",
-                      help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)")
-    opts.add_argument("--no-pqos", action="store_true",
-                      help="Disable pQoS model inference (opportunistic baseline)")
+    opts.add_argument(
+        "--epochs", type=int, default=0, help="Training epochs (0 = use config default)"
+    )
+    opts.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="PyTorch device for training & selection: auto (cuda->mps->cpu), cpu, cuda, mps (default: auto)",
+    )
+    opts.add_argument(
+        "--feedback_device",
+        type=str,
+        default="cpu",
+        help="PyTorch device for feedback loops (default: cpu)",
+    )
+    opts.add_argument(
+        "--retrain_interval",
+        type=int,
+        default=500,
+        help="Feedback retraining interval (default: 500)",
+    )
+    opts.add_argument(
+        "--base_packet_size",
+        type=int,
+        default=1024,
+        help="Base packet size in bytes (default: 1024)",
+    )
+    opts.add_argument(
+        "--correction_exp",
+        type=float,
+        default=PDR_CORRECTION_EXPONENT,
+        help=f"PDR correction exponent (default: {PDR_CORRECTION_EXPONENT})",
+    )
+    opts.add_argument(
+        "--tx_interval",
+        type=int,
+        default=None,
+        help="Override TX interval in ms for all RATs (default: per-RAT from config)",
+    )
+    opts.add_argument(
+        "--no-dtmc",
+        action="store_true",
+        help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)",
+    )
+    opts.add_argument(
+        "--no-pqos",
+        action="store_true",
+        help="Disable pQoS model inference (opportunistic baseline)",
+    )
 
     skip = p.add_argument_group("Skip stages (applied to training run)")
     skip.add_argument("--skip_trimming", action="store_true")
@@ -113,7 +177,11 @@ def set_terminal_title(title: str) -> None:
 
 
 def progress_banner(
-    step: int, total: int, label: str, argv: list[str], batch_start: float,
+    step: int,
+    total: int,
+    label: str,
+    argv: list[str],
+    batch_start: float,
 ) -> None:
     """Print a progress header and update terminal title before each run."""
     elapsed = time.time() - batch_start
@@ -139,8 +207,10 @@ def progress_banner(
 
     print()
     print("#" * 68)
-    print(f"#  [{bar}] {step}/{total} ({pct:.0f}%)  "
-          f"elapsed {fmt_duration(elapsed)}  {eta_str}")
+    print(
+        f"#  [{bar}] {step}/{total} ({pct:.0f}%)  "
+        f"elapsed {fmt_duration(elapsed)}  {eta_str}"
+    )
     print(f"#  {label}")
     print(f"#  argv: python -m run_pipeline {' '.join(argv)}")
     print("#" * 68)
@@ -167,7 +237,9 @@ def run_pipeline(
         return True
     except Exception as e:
         elapsed = time.time() - t0
-        print(f"\n>> [{step + 1}/{total}] {label} FAILED after {fmt_duration(elapsed)}: {e}")
+        print(
+            f"\n>> [{step + 1}/{total}] {label} FAILED after {fmt_duration(elapsed)}: {e}"
+        )
         return False
 
 
@@ -192,10 +264,16 @@ def main() -> None:
 
     # Common feedback args
     fb_args = [
-        "--seed", str(args.seed),
-        "--retrain_interval", str(args.retrain_interval),
-        "--base_packet_size", str(args.base_packet_size),
-        "--correction_exp", str(args.correction_exp),
+        "--seed",
+        str(args.seed),
+        "--feedback_device",
+        args.feedback_device,
+        "--retrain_interval",
+        str(args.retrain_interval),
+        "--base_packet_size",
+        str(args.base_packet_size),
+        "--correction_exp",
+        str(args.correction_exp),
     ]
     if args.tx_interval is not None:
         fb_args += ["--tx-interval", str(args.tx_interval)]
@@ -225,11 +303,19 @@ def main() -> None:
     total_runs = n_train + n_select + n_feedback
     results: list[tuple[str, bool, float]] = []
 
+    from learning.model_torch import resolve_torch_device
+
+    resolved_train_device = resolve_torch_device(args.device)
+    resolved_fb_device = resolve_torch_device(args.feedback_device)
+
     print("=" * 68)
     print(f"  Batch run started at {batch_stamp}")
     print(f"  Models:     {args.models}")
+    print(f"  RATs:       {args.rats}")
     print(f"  Vehicles:   {args.vehicles}")
     print(f"  Seed:       {args.seed}")
+    print(f"  Device:     {resolved_train_device} (requested: {args.device})")
+    print(f"  FB Device:  {resolved_fb_device} (requested: {args.feedback_device})")
     if args.train_data:
         print(f"  Train data: {args.train_data}")
     print(f"  Infer data: {args.infer_data}")
@@ -252,7 +338,14 @@ def main() -> None:
             t0 = time.time()
             argv = [
                 *train_data_args,
-                "--model", model,
+                "--model",
+                model,
+                "--rats",
+                *args.rats,
+                "--seed",
+                str(args.seed),
+                "--device",
+                args.device,
                 *skip_args,
                 *epoch_args,
                 "--skip_feedback",
@@ -276,9 +369,14 @@ def main() -> None:
             label = f"SELECT {model.upper()} (infer)"
             t0 = time.time()
             argv = [
-                "--data", args.infer_data,
-                "--model", model,
-                "--load", "existing",
+                "--data",
+                args.infer_data,
+                "--model",
+                model,
+                "--device",
+                args.device,
+                "--load",
+                "existing",
                 "--skip_trimming",
                 "--skip_matching",
                 "--skip_training",
@@ -313,13 +411,16 @@ def main() -> None:
             argv = [
                 *infer_data_args,
                 *merged_csv_args,
-                "--model", model,
-                "--load", "existing",
+                "--model",
+                model,
+                "--load",
+                "existing",
                 "--skip_trimming",
                 "--skip_matching",
                 "--skip_training",
                 "--skip_selection",
-                "--num_vehicles", str(nv),
+                "--num_vehicles",
+                str(nv),
                 *fb_args,
             ]
             ok = run_pipeline(argv, label, step, total_runs, batch_start)

@@ -54,6 +54,7 @@ from learning.model_torch import (
     automatic_train_torch,
     save_torch_model,
     load_torch_model,
+    resolve_torch_device,
 )
 
 
@@ -259,18 +260,25 @@ def parse_args():
     parser.add_argument(
         "--seed", type=int, help="Random seed for reproducible training"
     )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="PyTorch device: auto (cuda->mps->cpu), cpu, cuda, mps (default: auto)",
+    )
     return parser.parse_args()
 
 
 def train_single_model_torch(
-    model_type, timesteps, features, X_train, y_train_dict, rat, epochs
+    model_type, timesteps, features, X_train, y_train_dict, rat, epochs, device="auto"
 ):
     """Build, train, and save a single PyTorch model (mirrors train_single_model)."""
+    target_device = resolve_torch_device(device)
     display_name = {"lstm": "LSTM", "gru": "GRU", "rnn": "SimpleRNN"}[model_type]
     print("=" * 60)
-    print(f"Training {display_name} model (PyTorch)...")
+    print(f"Training {display_name} model (PyTorch on {target_device})...")
 
-    model = build_model_torch(model_type, timesteps, features)
+    model = build_model_torch(model_type, timesteps, features, device=target_device)
     metrics_logger = TorchMetricsLogger(model_type, rat)
     early_stopping = EarlyStopping(
         monitor="loss", patience=EARLY_STOPPING_PATIENCE, restore_best_weights=True
@@ -371,7 +379,7 @@ def main():
             )
 
         print(f"Loading existing {MODEL_TYPE} model for {RAT}...")
-        model = load_torch_model(MODEL_PATH)
+        model = load_torch_model(MODEL_PATH, device=args.device)
 
         history_path = os.path.join(
             config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history_pt.json"
@@ -392,7 +400,14 @@ def main():
             )
 
         model, history = train_single_model_torch(
-            MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, RAT, epochs
+            MODEL_TYPE,
+            TIMESTEPS,
+            FEATURES,
+            X_train,
+            y_train_dict,
+            RAT,
+            epochs,
+            device=args.device,
         )
 
         with open(

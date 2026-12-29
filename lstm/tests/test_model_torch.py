@@ -446,3 +446,187 @@ class TestMainTorchModelLoading:
 
         with pytest.raises(ValueError, match="does not match type 'lstm'"):
             mt.main()
+
+
+class TestTorchDeviceResolution:
+    """Tests for resolve_torch_device() priority and validation."""
+
+    def test_auto_prefers_cuda_over_mps_and_cpu(self, monkeypatch):
+        from learning.model_torch import resolve_torch_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        if hasattr(torch.backends, "mps"):
+            monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+
+        assert resolve_torch_device("auto") == torch.device("cuda")
+        assert resolve_torch_device(None) == torch.device("cuda")
+
+    def test_auto_falls_back_to_mps_when_no_cuda(self, monkeypatch):
+        from learning.model_torch import resolve_torch_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        if not hasattr(torch.backends, "mps"):
+            pytest.skip("torch.backends.mps not present in this PyTorch build")
+        monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+
+        assert resolve_torch_device("auto") == torch.device("mps")
+
+    def test_auto_falls_back_to_cpu_when_no_accelerator(self, monkeypatch):
+        from learning.model_torch import resolve_torch_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        if hasattr(torch.backends, "mps"):
+            monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+
+        assert resolve_torch_device("auto") == torch.device("cpu")
+
+    def test_explicit_unavailable_cuda_raises(self, monkeypatch):
+        from learning.model_torch import resolve_torch_device
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        with pytest.raises(ValueError, match="CUDA"):
+            resolve_torch_device("cuda")
+
+    def test_explicit_unavailable_mps_raises(self, monkeypatch):
+        from learning.model_torch import resolve_torch_device
+
+        if hasattr(torch.backends, "mps"):
+            monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+        with pytest.raises(ValueError, match="MPS"):
+            resolve_torch_device("mps")
+
+    def test_explicit_cpu_succeeds(self):
+        from learning.model_torch import resolve_torch_device
+
+        assert resolve_torch_device("cpu") == torch.device("cpu")
+        assert resolve_torch_device(torch.device("cpu")) == torch.device("cpu")
+
+
+class TestTorchDevicePlacementAndCLI:
+    """Tests for device placement, portable checkpoints, GPU training, and CLI flags."""
+
+    def test_save_and_load_device_roundtrip_cpu(self, tmp_path):
+        from learning.model_torch import (
+            build_model_torch,
+            save_torch_model,
+            load_torch_model,
+        )
+
+        model = build_model_torch("lstm", timesteps=5, features=4, device="cpu")
+        assert next(model.parameters()).device.type == "cpu"
+
+        ckpt_path = tmp_path / "lstm_pc5_100.pt"
+        save_torch_model(model, str(ckpt_path))
+        raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        assert all(t.device.type == "cpu" for t in raw["state_dict"].values())
+
+        loaded = load_torch_model(str(ckpt_path), device="cpu")
+        assert next(loaded.parameters()).device.type == "cpu"
+
+    def test_end_to_end_on_available_accelerator(self, tmp_path):
+        """Exercise seed + build + fit + EarlyStopping + predict + save/load on CUDA/MPS."""
+        from learning.model_torch import (
+            resolve_torch_device,
+            build_model_torch,
+            fit_torch,
+            evaluate_torch,
+            EarlyStopping,
+            save_torch_model,
+            load_torch_model,
+        )
+        from learning.seed import set_torch_seed
+
+        device = resolve_torch_device("auto")
+        if device.type == "cpu":
+            pytest.skip("No GPU accelerator (CUDA/MPS) available on this host")
+
+        set_torch_seed(42)
+        model = build_model_torch("lstm", timesteps=5, features=4, device=device)
+        assert next(model.parameters()).device.type == device.type
+
+        X = np.random.rand(32, 5, 4).astype(np.float32)
+        y = {
+            "latency_ms": np.random.rand(32).astype(np.float32),
+            "pdr": np.random.rand(32).astype(np.float32),
+        }
+
+        es = EarlyStopping(monitor="loss", patience=2, restore_best_weights=True)
+        hist = fit_torch(
+            model,
+            X,
+            y,
+            epochs=2,
+            batch_size=16,
+            validation_split=0.25,
+            callbacks=[es],
+            verbose=0,
+        )
+        assert len(hist["loss"]) == 2
+        assert len(hist["val_loss"]) == 2
+
+        preds = model.predict(X, batch_size=16)
+        assert preds[0].shape == (32, 1) and preds[1].shape == (32, 1)
+
+        metrics = evaluate_torch(model, X, y, batch_size=16)
+        assert metrics["loss"] >= 0.0
+
+        # Checkpoint must store CPU-portable tensors even when saved from GPU
+        ckpt_path = tmp_path / "lstm_pc5_gpu.pt"
+        save_torch_model(model, str(ckpt_path))
+        raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+        assert all(t.device.type == "cpu" for t in raw["state_dict"].values())
+
+        reloaded_gpu = load_torch_model(str(ckpt_path), device=device)
+        assert next(reloaded_gpu.parameters()).device.type == device.type
+        reloaded_cpu = load_torch_model(str(ckpt_path), device="cpu")
+        assert next(reloaded_cpu.parameters()).device.type == "cpu"
+
+    def test_cli_device_defaults_and_overrides(self, monkeypatch):
+        """Verify --device defaults to 'auto' and --feedback_device defaults to 'cpu'."""
+        import learning.main_torch as mt
+        import run_pipeline
+        import run_batch
+
+        monkeypatch.setattr(
+            sys, "argv", ["main_torch.py", "--rat", "dsrc", "--model", "lstm"]
+        )
+        assert mt.parse_args().device == "auto"
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["main_torch.py", "--rat", "dsrc", "--model", "lstm", "--device", "cpu"],
+        )
+        assert mt.parse_args().device == "cpu"
+
+        rp_args = run_pipeline.parse_args(["--data", "/tmp/data"])
+        assert rp_args.device == "auto"
+        assert rp_args.feedback_device == "cpu"
+
+        rp_override = run_pipeline.parse_args(
+            ["--data", "/tmp/data", "--device", "cpu", "--feedback_device", "auto"]
+        )
+        assert rp_override.device == "cpu"
+        assert rp_override.feedback_device == "auto"
+
+        monkeypatch.setattr(sys, "argv", ["run_batch.py", "--train_data", "/tmp/data"])
+        rb_args = run_batch.parse_args()
+        assert rb_args.device == "auto"
+        assert rb_args.feedback_device == "cpu"
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "run_batch.py",
+                "--train_data",
+                "/tmp/data",
+                "--device",
+                "cpu",
+                "--feedback_device",
+                "auto",
+            ],
+        )
+        rb_override = run_batch.parse_args()
+        assert rb_override.device == "cpu"
+        assert rb_override.feedback_device == "auto"

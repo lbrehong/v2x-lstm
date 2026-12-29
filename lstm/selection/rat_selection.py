@@ -461,7 +461,7 @@ def opportunistic_best_rat(df, pdr_threshold=None):
     return df
 
 
-def process_all(input_dir):
+def process_all(input_dir, device="auto"):
     """Process all RATs and models."""
     for rat in RATS:
         dfl = pd.read_csv(os.path.join(input_dir, f"matched_{rat}.csv"))
@@ -474,7 +474,7 @@ def process_all(input_dir):
         print("___ Preprocessing complete.")
 
         for model_type in MODELS:
-            model_f = load_torch_model(get_latest_model(model_type, rat))
+            model_f = load_torch_model(get_latest_model(model_type, rat), device=device)
 
             print("____________________________________________________")
             print("Automatic retraining.")
@@ -493,7 +493,7 @@ def process_all(input_dir):
             print(f"{rat}: {model_type} predictions done.")
 
 
-def process_file(input_csv, model_type, output_csv, input_dir):
+def process_file(input_csv, model_type, output_csv, input_dir, device="auto"):
     """Process a single file with specified model type."""
     dfl = pd.read_csv(os.path.join(input_dir, input_csv))
     df_gps = grab_gps(dfl)
@@ -513,9 +513,9 @@ def process_file(input_csv, model_type, output_csv, input_dir):
         df, new=True, rat="dsrc", target_cols=TARGET_COLS, seq_length=TIMESTEPS
     )
 
-    model_dsrc = load_torch_model(get_latest_model(model_type, "dsrc"))
-    model_cv2x = load_torch_model(get_latest_model(model_type, "pc5"))
-    model_5g = load_torch_model(get_latest_model(model_type, "5g"))
+    model_dsrc = load_torch_model(get_latest_model(model_type, "dsrc"), device=device)
+    model_cv2x = load_torch_model(get_latest_model(model_type, "pc5"), device=device)
+    model_5g = load_torch_model(get_latest_model(model_type, "5g"), device=device)
 
     print("GPS Data shape:", df.shape)
     print("First few GPS entries:\n", df[:5])
@@ -889,6 +889,12 @@ if __name__ == "__main__":
         "--model_type", type=str, help="RNN model type (lstm, gru, rnn, or all)"
     )
     parser.add_argument("--output", type=str, help="Output path for api_batch mode")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="PyTorch device: auto (cuda->mps->cpu), cpu, cuda, mps (default: auto)",
+    )
     args = parser.parse_args()
 
     INPUT = args.input
@@ -916,7 +922,7 @@ if __name__ == "__main__":
                     if model_path is None:
                         print(f"  Warning: no {mt} model found for {rat}, skipping")
                         continue
-                    model_f = load_torch_model(model_path)
+                    model_f = load_torch_model(model_path, device=args.device)
                     latency, pdr = get_predictions(model_f, rat, super_df)
                     super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
                     super_df[f"pred_pdr_{rat}_{mt}"] = pdr
@@ -942,6 +948,7 @@ if __name__ == "__main__":
                 MODEL_TYPE,
                 os.path.join(os.path.dirname(INPUT), "selection_results.csv"),
                 INPUT,
+                device=args.device,
             )
 
     elif MODE == "view":
