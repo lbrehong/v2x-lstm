@@ -362,10 +362,12 @@ class TestIntegratedQueueSimulatorPHY:
         assert sim.queue_sim.enforce_phy_limits is False
 
     def test_simulation_tracks_tx_time(self, sample_data):
-        """Simulation should track mean TX time."""
+        """Simulation should track positive mean TX time matching results."""
         sim = IntegratedQueueSimulator(network_data=sample_data, seed=42)
         metrics = sim.run(max_packets=10)
-        assert metrics.mean_tx_time_ms >= 0
+        df = sim.get_results_dataframe()
+        assert metrics.mean_tx_time_ms > 0
+        assert metrics.mean_tx_time_ms == pytest.approx(df["tx_time_ms"].mean())
 
     def test_results_include_tx_time(self, sample_data):
         """Results DataFrame should include TX time."""
@@ -570,3 +572,189 @@ class TestRBCapacityIntegration:
             tx_time = calculate_tx_time_ms(packet_size, rat)
             expected_base = (packet_size * 8) / bits_per_ms
             assert tx_time >= expected_base * 0.9
+
+
+class TestIntegratedQueueSimulatorIssue5:
+    """Regression tests for Issue #5 defects in QueueSimulator & IntegratedQueueSimulator."""
+
+    def test_can_enqueue_rejects_unavailable(self):
+        """UNAVAILABLE RAT must never be enqueueable."""
+        sim = QueueSimulator(enforce_phy_limits=False)
+        assert sim.can_enqueue(1024, RATType.UNAVAILABLE) is False
+        assert sim.enqueue(1024, RATType.UNAVAILABLE) is False
+        assert sim.metrics.dropped_packets == 1
+
+    def test_uses_ground_truth_pdr_over_predicted_pdr(self):
+        """Delivery outcome must draw from actual observed PDR when present, preserving 0.0 outages."""
+        # Optimistic model prediction (1.0), but actual 5G channel is in total outage (0.0)
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 15,
+                "longitude": [1.47] * 15,
+                "selected_rat": ["5g"] * 15,
+                "pred_pdr": [1.0] * 15,
+                "pdr_5g": [0.0] * 15,
+                "pred_latency": [15.0] * 15,
+            }
+        )
+        sim = IntegratedQueueSimulator(network_data=data, seed=42)
+        metrics = sim.run(max_packets=15)
+        assert metrics.total_packets == 15
+        assert metrics.successful_packets == 0
+        assert metrics.pdr == 0.0
+        assert metrics.per_rat_pdr[RATType.FiveG] == 0.0
+
+        # When actual PDR is absent (precomputed-only CSV), falls back to pred_pdr
+        data_precomputed = data.drop(columns=["pdr_5g"])
+        sim_fb = IntegratedQueueSimulator(network_data=data_precomputed, seed=42)
+        metrics_fb = sim_fb.run(max_packets=15)
+        assert metrics_fb.total_packets == 15
+        assert metrics_fb.successful_packets == 15
+
+    def test_latency_includes_queue_wait_time(self):
+        """Queued packets must include queueing delay in reported latency_ms."""
+        # PC5 1024B tx_time is ~4.9ms (> 200 pkt/s); push 500 pkt/s without PHY drops
+        # so packets genuinely wait in the PC5 queue.
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 15,
+                "longitude": [1.47] * 15,
+                "selected_rat": ["pc5"] * 15,
+                "pred_pdr": [1.0] * 15,
+                "pdr_pc5": [1.0] * 15,
+            }
+        )
+        sim = IntegratedQueueSimulator(
+            network_data=data,
+            arrival_rate_hz=500.0,
+            enforce_phy_limits=False,
+            seed=42,
+        )
+        sim.run(duration=1.0)
+        df = sim.get_results_dataframe()
+        assert len(df) == 15
+        assert "queue_wait_ms" in df.columns
+        assert df["queue_wait_ms"].max() > 0.0
+        # Later packets accumulate queue wait; total latency always exceeds queue_wait_ms
+        assert (df["latency_ms"] > df["queue_wait_ms"]).all()
+
+    def test_channel_service_uses_tx_time_not_e2e_latency(self):
+        """5G at 200 pkt/s (5ms interval < 15ms E2E latency, > 0.1ms TX time) must not back up."""
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 30,
+                "longitude": [1.47] * 30,
+                "selected_rat": ["5g"] * 30,
+                "pred_pdr": [0.99] * 30,
+                "pdr_5g": [0.99] * 30,
+            }
+        )
+        sim = IntegratedQueueSimulator(
+            network_data=data,
+            arrival_rate_hz=200.0,  # 5ms inter-arrival (faster than 15ms E2E, slower than tx_time)
+            enforce_phy_limits=True,
+            seed=42,
+        )
+        metrics = sim.run(duration=1.0)
+        df = sim.get_results_dataframe()
+        assert metrics.dropped_packets == 0
+        assert len(df) == 30
+        assert df["queue_wait_ms"].max() == pytest.approx(0.0, abs=1e-6)
+
+    def test_handles_unavailable_rat_without_crash(self):
+        """UNAVAILABLE decisions (both CSV 'NaN' and live rat_api) must not raise KeyError."""
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 6,
+                "longitude": [1.47] * 6,
+                "selected_rat": [
+                    "NaN",
+                    "NaN",
+                    "5g",
+                    "NaN",
+                    "5g",
+                    "NaN",
+                ],
+                "pred_pdr": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+                "pdr_5g": [0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+            }
+        )
+        sim = IntegratedQueueSimulator(network_data=data, seed=42)
+        metrics = sim.run(max_packets=6)
+        assert metrics.total_packets == 6
+        assert metrics.successful_packets == 2
+        assert metrics.failed_packets == 4
+        assert metrics.dropped_packets == 4
+        assert metrics.rat_usage[RATType.UNAVAILABLE] == 4
+        assert metrics.per_rat_pdr[RATType.UNAVAILABLE] == 0.0
+        assert metrics.per_rat_pdr[RATType.FiveG] == 1.0
+
+        # Also verify live rat_api returning RATType.UNAVAILABLE directly
+        class _AlwaysUnavailableAPI:
+            def select_rat(self, state, queue_context=None):
+                return RATDecision(
+                    selected_rat=RATType.UNAVAILABLE,
+                    confidence=0.0,
+                    predicted_latency_ms=float("inf"),
+                    predicted_pdr=0.0,
+                    all_predictions={},
+                )
+
+        sim_live = IntegratedQueueSimulator(
+            rat_api=_AlwaysUnavailableAPI(),
+            network_data=data,
+            seed=42,
+        )
+        metrics_live = sim_live.run(max_packets=6)
+        assert metrics_live.total_packets == 6
+        assert metrics_live.dropped_packets == 6
+        assert metrics_live.per_rat_pdr[RATType.UNAVAILABLE] == 0.0
+
+    def test_router_updates_current_rat_for_queue_context(self):
+        """_router must keep queue_sim.current_rat synced so get_queue_context reflects DTMC size."""
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 25,
+                "longitude": [1.47] * 25,
+                "selected_rat": ["5g"] * 25,
+                "pred_pdr": [1.0] * 25,
+                "pdr_5g": [1.0] * 25,
+            }
+        )
+        sim = IntegratedQueueSimulator(
+            network_data=data,
+            arrival_rate_hz=20.0,
+            base_packet_size=1024,
+            seed=42,
+        )
+        sim.run(max_packets=25)
+        assert sim.queue_sim.current_rat == RATType.FiveG
+        # After 25 perfect packets, 5G DTMC scaled up above 1024 and context reflects it
+        expected_size = sim.queue_sim.dtmc_sizers[RATType.FiveG].current_size
+        assert expected_size > 1024
+        assert sim.queue_sim.get_queue_context().avg_packet_size_bytes == expected_size
+
+    def test_per_rat_pdr_includes_overflow_drops(self):
+        """per_rat_pdr must account for queue-overflow drops to match aggregate metrics.pdr."""
+        # Saturate PC5 at 1000 pkt/s (1ms interval << ~4.9ms tx_time) with PHY queue limits enabled
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 40,
+                "longitude": [1.47] * 40,
+                "selected_rat": ["pc5"] * 40,
+                "pred_pdr": [1.0] * 40,
+                "pdr_pc5": [1.0] * 40,
+            }
+        )
+        sim = IntegratedQueueSimulator(
+            network_data=data,
+            arrival_rate_hz=1000.0,
+            enforce_phy_limits=True,
+            seed=42,
+        )
+        metrics = sim.run(duration=1.0)
+        assert metrics.dropped_packets > 0
+        assert metrics.per_rat_dropped_packets[RATType.PC5] == metrics.dropped_packets
+        # Single RAT: per_rat_pdr must equal aggregate metrics.pdr (strictly < 1.0 due to drops)
+        assert metrics.per_rat_pdr[RATType.PC5] < 1.0
+        assert metrics.per_rat_pdr[RATType.PC5] == pytest.approx(metrics.pdr)

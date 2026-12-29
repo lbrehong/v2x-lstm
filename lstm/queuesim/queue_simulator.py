@@ -232,6 +232,9 @@ class QueueSimulator:
         Returns:
             True if packet can be enqueued
         """
+        if rat == RATType.UNAVAILABLE:
+            return False
+
         if not self.enforce_phy_limits:
             return True
 
@@ -521,26 +524,40 @@ class IntegratedQueueSimulator:
             model_type="fallback",
         )
 
+    @staticmethod
+    def _get_actual_pdr(state: Optional[NetworkState], rat: RATType) -> Optional[float]:
+        """Extract observed ground-truth PDR for *rat* from NetworkState, if present."""
+        if state is None:
+            return None
+        val = {
+            RATType.DSRC: state.dsrc_pdr,
+            RATType.PC5: state.pc5_pdr,
+            RATType.FiveG: state.fiveg_pdr,
+        }.get(rat)
+        if val is None or (isinstance(val, (float, np.floating)) and np.isnan(val)):
+            return None
+        return float(np.clip(val, 0.0, 1.0))
+
     def _simulate_transmission(
         self,
         rat: RATType,
         packet_size: int,
-        predicted_pdr: float,
-    ) -> Tuple[bool, float, float]:
+        base_pdr: float,
+    ) -> Tuple[bool, float, float, float]:
         """
         Simulate transmission outcome with PHY-layer modeling.
 
         Args:
             rat: Selected RAT
             packet_size: Packet size in bytes
-            predicted_pdr: PDR prediction (at base packet size)
+            base_pdr: Ground-truth PDR (at base packet size), or predicted PDR fallback
 
         Returns:
-            (success, latency_ms, tx_time_ms)
+            (success, link_latency_ms, tx_time_ms, corrected_pdr)
         """
         # Apply packet size correction
         corrected_pdr = correct_pdr_for_packet_size(
-            predicted_pdr,
+            base_pdr,
             self.base_packet_size,
             packet_size,
             self.correction_exponent,
@@ -564,12 +581,12 @@ class IntegratedQueueSimulator:
         # Size-dependent component
         size_factor = packet_size / self.base_packet_size
 
-        # Total latency = base + tx_time + size adjustment + jitter
-        latency = (
+        # Link latency = base + tx_time + size adjustment + jitter
+        link_latency = (
             (base_latency + tx_time_ms) * jitter_factor * (0.95 + 0.1 * size_factor)
         )
 
-        return success, latency, tx_time_ms
+        return success, link_latency, tx_time_ms, corrected_pdr
 
     def _packet_generator(self, env: simpy.Environment, arrival_queue: simpy.Store):
         """SimPy process: Generate packets at specified rate into arrival queue."""
@@ -611,6 +628,33 @@ class IntegratedQueueSimulator:
                 self.queue_sim.metrics.rat_switches += 1
             previous_rat = selected_rat
 
+            # Handle UNAVAILABLE cleanly (no per-RAT radio queue exists for UNAVAILABLE)
+            if selected_rat == RATType.UNAVAILABLE:
+                metrics = self.queue_sim.metrics
+                metrics.total_packets += 1
+                metrics.failed_packets += 1
+                metrics.dropped_packets += 1
+                metrics.per_rat_dropped_packets[selected_rat] = (
+                    metrics.per_rat_dropped_packets.get(selected_rat, 0) + 1
+                )
+                metrics.rat_usage[selected_rat] = (
+                    metrics.rat_usage.get(selected_rat, 0) + 1
+                )
+                self.queue_sim.update_pdr_estimate(
+                    TransmissionOutcome(
+                        timestamp_ms=int(env.now * 1000),
+                        rat_used=selected_rat,
+                        packet_size_bytes=self.base_packet_size,
+                        actual_latency_ms=0.0,
+                        delivered=False,
+                        network_state=state,
+                    )
+                )
+                continue
+
+            # Keep QueueSimulator.current_rat in sync for get_queue_context()
+            self.queue_sim.current_rat = selected_rat
+
             # Get packet size decision (uses moving window PDR from actual outcomes)
             packet_decision = self.queue_sim.decide_packet_size(rat_decision, env.now)
             packet_size = packet_decision.packet_size_bytes
@@ -649,14 +693,13 @@ class IntegratedQueueSimulator:
     def _rat_processor(self, env: simpy.Environment, rat: RATType):
         """SimPy process: Process packets from a single RAT's queue."""
         rat_queue = self.rat_queues[rat]
-        tx_times: List[float] = []
 
         while True:
             # Check termination: router done and queue empty
             if self._stop_simulation and len(rat_queue.items) == 0:
                 break
 
-            # Try to get a packet with a short timeout to allow checking _stop_simulation
+            # Try to get a packet
             try:
                 packet = yield rat_queue.get()
             except simpy.Interrupt:
@@ -667,16 +710,26 @@ class IntegratedQueueSimulator:
             state = packet["network_state"]
             selected_rat = packet["rat"]
 
+            # Queueing delay experienced while waiting for radio service
+            queue_wait_ms = max(0.0, (env.now - packet["arrival_time"]) * 1000.0)
+
             # Dequeue from per-RAT tracking
             self.queue_sim.dequeue(packet_size, selected_rat)
 
+            # Use ground-truth observed PDR when available (fallback to predicted_pdr)
+            actual_pdr = self._get_actual_pdr(state, selected_rat)
+            base_pdr = (
+                actual_pdr if actual_pdr is not None else rat_decision.predicted_pdr
+            )
+
             # Simulate transmission with PHY-layer model
-            success, latency, tx_time = self._simulate_transmission(
+            success, link_latency, tx_time, corrected_pdr = self._simulate_transmission(
                 selected_rat,
                 packet_size,
-                rat_decision.predicted_pdr,
+                base_pdr,
             )
-            tx_times.append(tx_time)
+            latency = queue_wait_ms + link_latency
+            self._tx_times.append(tx_time)
 
             # Create outcome and update PDR estimate
             outcome = TransmissionOutcome(
@@ -707,14 +760,6 @@ class IntegratedQueueSimulator:
             dtmc = self.queue_sim.dtmc_sizers.get(selected_rat)
             dtmc_state = dtmc.current_state if dtmc else 0
 
-            # Record transmission
-            corrected_pdr = correct_pdr_for_packet_size(
-                rat_decision.predicted_pdr,
-                self.base_packet_size,
-                packet_size,
-                self.correction_exponent,
-            )
-
             record = TransmissionRecord(
                 timestamp=env.now,
                 rat=selected_rat,
@@ -739,6 +784,7 @@ class IntegratedQueueSimulator:
                     "corrected_pdr": corrected_pdr,
                     "success": success,
                     "latency_ms": latency,
+                    "queue_wait_ms": queue_wait_ms,
                     "tx_time_ms": tx_time,
                     "queue_depth": self.queue_sim._queue_depth.get(selected_rat, 0),
                     "dtmc_state": dtmc_state,
@@ -747,11 +793,8 @@ class IntegratedQueueSimulator:
                 }
             )
 
-            # Simulate transmission delay (independent per RAT)
-            yield env.timeout(latency / 1000.0)
-
-        # Store tx_times for this RAT processor
-        self._tx_times.extend(tx_times)
+            # Radio transmitter is occupied for air-interface TX service time only
+            yield env.timeout(tx_time / 1000.0)
 
     def run(
         self,
@@ -822,33 +865,37 @@ class IntegratedQueueSimulator:
             metrics.mean_queue_depth = np.mean([r.queue_depth for r in metrics.records])
             metrics.mean_packet_size = np.mean([r.packet_size for r in metrics.records])
 
-            # Compute per-RAT metrics from records
-            from collections import defaultdict
+        # Compute per-RAT metrics across both transmitted records and dropped packets
+        from collections import defaultdict
 
-            rat_records: Dict[RATType, List[TransmissionRecord]] = defaultdict(list)
-            for r in metrics.records:
-                rat_records[r.rat].append(r)
+        rat_records: Dict[RATType, List[TransmissionRecord]] = defaultdict(list)
+        for r in metrics.records:
+            rat_records[r.rat].append(r)
 
-            for rat, recs in rat_records.items():
+        all_rats = set(rat_records.keys()) | set(metrics.per_rat_dropped_packets.keys())
+        for rat in all_rats:
+            recs = rat_records.get(rat, [])
+            drops = metrics.per_rat_dropped_packets.get(rat, 0)
+            total = len(recs) + drops
+            successful = sum(1 for r in recs if r.success)
+            metrics.per_rat_pdr[rat] = successful / total if total > 0 else 0.0
+
+            if recs:
                 # Per-RAT mean queue depth
                 metrics.per_rat_mean_queue_depth[rat] = float(
                     np.mean([r.queue_depth for r in recs])
                 )
-                # Per-RAT PDR
-                total = len(recs)
-                successful = sum(1 for r in recs if r.success)
-                metrics.per_rat_pdr[rat] = successful / total if total > 0 else 0.0
                 # Per-RAT latency
                 rat_latencies = [r.latency_ms for r in recs]
                 metrics.per_rat_mean_latency_ms[rat] = float(np.mean(rat_latencies))
                 metrics.per_rat_max_latency_ms[rat] = float(max(rat_latencies))
                 # Per-RAT throughput (successful bytes / duration)
                 successful_bytes = sum(r.packet_size for r in recs if r.success)
-                duration = (
+                rat_duration = (
                     recs[-1].timestamp - recs[0].timestamp if len(recs) > 1 else 0.0
                 )
                 metrics.per_rat_throughput_bps[rat] = (
-                    successful_bytes / duration if duration > 0 else 0.0
+                    successful_bytes / rat_duration if rat_duration > 0 else 0.0
                 )
 
         # Mean TX time
@@ -1000,8 +1047,8 @@ def main():
     parser.add_argument(
         "--correction-exp",
         type=float,
-        default=0.8,
-        help="PDR correction exponent (default: 0.8)",
+        default=PDR_CORRECTION_EXPONENT,
+        help=f"PDR correction exponent (default: {PDR_CORRECTION_EXPONENT})",
     )
     parser.add_argument(
         "--seed", type=int, default=None, help="Random seed for reproducibility"
