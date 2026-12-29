@@ -1,6 +1,7 @@
 """
 Shared utility functions for the RAT prediction project.
 """
+
 import os
 import glob
 import re
@@ -33,7 +34,7 @@ def get_latest_model(
     rat: str,
     model_dir: str = MODEL_DIR,
     include_retrained: bool = False,
-    extension: str = "keras",
+    extension: str = "pt",
 ) -> Optional[str]:
     """
     Find the most recent model file based on the model type and RAT.
@@ -43,8 +44,8 @@ def get_latest_model(
         rat: RAT type ('5g', 'pc5', 'dsrc')
         model_dir: Directory containing saved models
         include_retrained: If False (default), skip retrained_* files
-        extension: Model file extension without dot (default: "keras";
-            pass "pt" to look up PyTorch checkpoints instead)
+        extension: Model file extension without dot (default: "pt";
+            pass "keras" to look up legacy TensorFlow/Keras checkpoints)
 
     Returns:
         Path to most recent model, or None if not found
@@ -140,7 +141,9 @@ def row_to_network_state(
         latitude=float(lat),
         longitude=float(lon),
         # DSRC measurements
-        dsrc_latency_ms=safe_float(row.get("latency_ms_dsrc", row.get("dsrc_latency_ms"))),
+        dsrc_latency_ms=safe_float(
+            row.get("latency_ms_dsrc", row.get("dsrc_latency_ms"))
+        ),
         dsrc_pdr=safe_float(row.get("pdr_dsrc", row.get("dsrc_pdr"))),
         dsrc_rsrp_1=safe_float(row.get("rsrp_1", row.get("dsrc_rsrp_1"))),
         dsrc_rsrp_2=safe_float(row.get("rsrp_2", row.get("dsrc_rsrp_2"))),
@@ -148,7 +151,9 @@ def row_to_network_state(
         pc5_latency_ms=safe_float(row.get("latency_ms_pc5", row.get("pc5_latency_ms"))),
         pc5_pdr=safe_float(row.get("pdr_pc5", row.get("pc5_pdr"))),
         # 5G measurements
-        fiveg_latency_ms=safe_float(row.get("latency_ms_5g", row.get("fiveg_latency_ms", row.get("latency_ms")))),
+        fiveg_latency_ms=safe_float(
+            row.get("latency_ms_5g", row.get("fiveg_latency_ms", row.get("latency_ms")))
+        ),
         fiveg_pdr=safe_float(row.get("pdr_5g", row.get("fiveg_pdr", row.get("pdr")))),
         fiveg_sinr=safe_float(row.get("sinr", row.get("fiveg_sinr"))),
         fiveg_rsrp=safe_float(row.get("rsrp", row.get("fiveg_rsrp"))),

@@ -30,6 +30,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
+import copy
 import random
 import time
 from collections import Counter
@@ -54,6 +55,7 @@ from config import (
     TX_INTERVAL_MS,
 )
 from utils import row_to_network_state, ensure_dir_exists
+from learning.model_torch import evaluate_torch, fit_torch, save_torch_model
 from selection.api import RATSelectionAPI
 from queuesim.queue_simulator import QueueSimulator
 from queuesim.dtmc_sizer import correct_pdr_for_packet_size
@@ -276,63 +278,45 @@ def _retrain_model(
     retrain_log: List[Dict],
     latency_scaler=None,
 ):
-    """Run one retraining cycle on the buffered data for *rat_str*.
+    """Run one PyTorch retraining cycle on the buffered data for *rat_str*.
 
     Safeguards:
-    - Saves model weights before retraining; rolls back if loss spikes >2x.
-    - Applies gradient clipping (clipnorm=1.0) to prevent large updates.
+    - Saves model state_dict before retraining; rolls back if loss spikes >2x.
+    - Applies gradient norm clipping (clip_grad_norm=1.0) to prevent large updates.
     """
     model = api.models[rat_str]
 
     # Save weights for potential rollback
-    weights_before = model.get_weights()
-
-    # Recompile optimizer with gradient clipping if not already set
-    if not getattr(model.optimizer, "clipnorm", None):
-        from keras.optimizers import Adam
-        from learning.model import rmse
-
-        lr = float(model.optimizer.learning_rate)
-        model.compile(
-            optimizer=Adam(learning_rate=lr, clipnorm=1.0),
-            loss={"latency_ms": "mse", "pdr": "mse"},
-            loss_weights={"latency_ms": 1.0, "pdr": 1.5},
-            metrics={"latency_ms": [rmse], "pdr": [rmse]},
-        )
+    weights_before = copy.deepcopy(model.state_dict())
 
     # Evaluate loss before retraining
-    # Returns [total_loss, latency_loss, pdr_loss, latency_rmse, pdr_rmse]
     y_dict = {"latency_ms": y_latency, "pdr": y_pdr}
-    eval_before = model.evaluate(x_buffer, y_dict, verbose=0)
-    if not isinstance(eval_before, list):
-        eval_before = [eval_before, None, None, None, None]
+    eval_before = evaluate_torch(model, x_buffer, y_dict, batch_size=32)
+    loss_before = eval_before["loss"]
 
-    loss_before = eval_before[0]
-
-    # Retrain for 1 epoch with validation split
-    lr_before = float(model.optimizer.learning_rate)
+    # Retrain for 1 epoch with validation split and gradient clipping
+    lr_before = float(model.optimizer.param_groups[0]["lr"])
     t0 = time.time()
-    history = model.fit(
+    h = fit_torch(
+        model,
         x_buffer,
         y_dict,
         epochs=1,
         batch_size=32,
-        verbose=1,
         validation_split=0.15,
+        verbose=1,
+        clip_grad_norm=1.0,
     )
     train_time_s = time.time() - t0
-    h = history.history
 
     # Evaluate loss after retraining on the full buffer
-    eval_after = model.evaluate(x_buffer, y_dict, verbose=0)
-    if not isinstance(eval_after, list):
-        eval_after = [eval_after]
-    loss_after = eval_after[0]
+    eval_after = evaluate_torch(model, x_buffer, y_dict, batch_size=32)
+    loss_after = eval_after["loss"]
 
     # Rollback if loss spiked significantly
     rolled_back = False
     if loss_before > 0 and loss_after > loss_before * 2.0:
-        model.set_weights(weights_before)
+        model.load_state_dict(weights_before)
         rolled_back = True
         print(
             f"  WARNING: Rolled back {api.model_type}_{rat_str} cycle {cycle}: "
@@ -352,6 +336,7 @@ def _retrain_model(
     latency_mae_ms = float(np.mean(np.abs(pred_latency_ms - actual_latency_ms)))
     pdr_mae = float(np.mean(np.abs(pred_pdr - y_pdr)))
 
+    val_loss = h.get("val_loss", [None])[0]
     retrain_log.append(
         {
             "cycle": cycle,
@@ -361,11 +346,11 @@ def _retrain_model(
             "learning_rate": lr_before,
             "rolled_back": rolled_back,
             # Before-retrain metrics
-            "loss_before": eval_before[0],
-            "latency_loss_before": eval_before[1],
-            "pdr_loss_before": eval_before[2],
-            "latency_rmse_before": eval_before[3],
-            "pdr_rmse_before": eval_before[4],
+            "loss_before": eval_before["loss"],
+            "latency_loss_before": eval_before["latency_ms_loss"],
+            "pdr_loss_before": eval_before["pdr_loss"],
+            "latency_rmse_before": eval_before["latency_ms_rmse"],
+            "pdr_rmse_before": eval_before["pdr_rmse"],
             # After-retrain training metrics
             "loss_after": h["loss"][0],
             "latency_loss_after": h["latency_ms_loss"][0],
@@ -373,7 +358,7 @@ def _retrain_model(
             "latency_rmse_after": h["latency_ms_rmse"][0],
             "pdr_rmse_after": h["pdr_rmse"][0],
             # After-retrain validation metrics
-            "val_loss": h.get("val_loss", [None])[0],
+            "val_loss": val_loss,
             "val_latency_loss": h.get("val_latency_ms_loss", [None])[0],
             "val_pdr_loss": h.get("val_pdr_loss", [None])[0],
             "val_latency_rmse": h.get("val_latency_ms_rmse", [None])[0],
@@ -386,10 +371,11 @@ def _retrain_model(
     status = (
         "ROLLED BACK" if rolled_back else f"loss {loss_before:.5f} -> {loss_after:.5f}"
     )
+    val_str = f"{val_loss:.5f}" if val_loss is not None else "n/a"
     print(
         f"  Retrained {api.model_type}_{rat_str}: "
         f"{status}  "
-        f"(val_loss={h.get('val_loss', [None])[0]:.5f}, "
+        f"(val_loss={val_str}, "
         f"lat_mae={latency_mae_ms:.2f}ms, pdr_mae={pdr_mae:.4f})  "
         f"({len(x_buffer)} samples, cycle {cycle}, {train_time_s:.2f}s)"
     )
@@ -661,9 +647,9 @@ def run_feedback_loop(
         if retrain_count.get(rat_str, 0) > 0:
             save_path = os.path.join(
                 MODEL_DIR,
-                f"retrained_{model_type}_{rat_str}_{int(time.time())}.keras",
+                f"retrained_{model_type}_{rat_str}_{int(time.time())}.pt",
             )
-            model.save(save_path)
+            save_torch_model(model, save_path)
             print(f"Final retrained model saved to {save_path}")
 
     # DTMC stats
@@ -1264,9 +1250,9 @@ def run_multi_vehicle_loop(
             if retrain_count.get(rat_str, 0) > 0:
                 save_path = os.path.join(
                     MODEL_DIR,
-                    f"retrained_{model_type}_{rat_str}_{int(time.time())}.keras",
+                    f"retrained_{model_type}_{rat_str}_{int(time.time())}.pt",
                 )
-                model.save(save_path)
+                save_torch_model(model, save_path)
                 print(f"Final retrained model saved to {save_path}")
 
     # Contention log

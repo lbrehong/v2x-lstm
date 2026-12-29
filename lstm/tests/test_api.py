@@ -43,7 +43,7 @@ class TestRATSelectionAPIInitialization:
     """Tests for RATSelectionAPI initialization."""
 
     @patch("selection.api.get_latest_model")
-    @patch("selection.api.load_model")
+    @patch("selection.api.load_torch_model")
     def test_api_initialization(self, mock_load_model, mock_get_latest_model):
         """API should initialize with model type and load models."""
         mock_get_latest_model.return_value = None  # No models available
@@ -59,7 +59,7 @@ class TestRATSelectionAPIInitialization:
         assert api.retrain_interval == 500
 
     @patch("selection.api.get_latest_model")
-    @patch("selection.api.load_model")
+    @patch("selection.api.load_torch_model")
     def test_api_initialization_with_gru(self, mock_load_model, mock_get_latest_model):
         """API should support gru model type."""
         mock_get_latest_model.return_value = None
@@ -71,7 +71,7 @@ class TestRATSelectionAPIInitialization:
         assert api.model_type == "gru"
 
     @patch("selection.api.get_latest_model")
-    @patch("selection.api.load_model")
+    @patch("selection.api.load_torch_model")
     def test_api_history_initialized_empty(
         self, mock_load_model, mock_get_latest_model
     ):
@@ -94,7 +94,7 @@ class TestRATSelectionAPIThresholds:
     """Tests for threshold configuration."""
 
     @patch("selection.api.get_latest_model")
-    @patch("selection.api.load_model")
+    @patch("selection.api.load_torch_model")
     def test_set_thresholds(self, mock_load_model, mock_get_latest_model):
         """set_thresholds should update threshold values."""
         mock_get_latest_model.return_value = None
@@ -112,7 +112,7 @@ class TestRATSelectionAPIThresholds:
         assert api.latency_margin == 2.0
 
     @patch("selection.api.get_latest_model")
-    @patch("selection.api.load_model")
+    @patch("selection.api.load_torch_model")
     def test_set_thresholds_partial(self, mock_load_model, mock_get_latest_model):
         """set_thresholds should only update provided values."""
         mock_get_latest_model.return_value = None
@@ -135,7 +135,7 @@ class TestStateToFeatures:
     def api_instance(self):
         """Create API instance with mocked model loading."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
@@ -216,7 +216,7 @@ class TestSequenceBuilding:
     def api_instance(self):
         """Create API instance with mocked model loading."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
@@ -285,7 +285,7 @@ class TestPacketSizeRecommendation:
     def api_instance(self):
         """Create API instance with mocked model loading."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
@@ -335,7 +335,7 @@ class TestRATSelectionWithMockedModels:
     def api_with_mock_models(self):
         """Create API with mocked models that return predictable values."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
 
             # Create mock models
@@ -346,7 +346,7 @@ class TestRATSelectionWithMockedModels:
                 np.array([[0.995]]),  # pdr
             ]
 
-            mock_get.return_value = "/fake/model/path.keras"
+            mock_get.return_value = "/fake/model/path.pt"
             mock_load.return_value = mock_model
 
             from selection.api import RATSelectionAPI
@@ -437,9 +437,9 @@ class TestRATSelectionWithMockedModels:
         because low predictions early in simulation are model warm-up artifacts.
         """
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
-            mock_get.return_value = "/fake/model/path.keras"
+            mock_get.return_value = "/fake/model/path.pt"
 
             # All models predict low PDR (below threshold of 0.99)
             mock_model_low = Mock()
@@ -477,9 +477,9 @@ class TestRATSelectionWithMockedModels:
         effective_pdr among those whose actual_pdr >= pdr_availability.
         """
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
-            mock_get.return_value = "/fake/model/path.keras"
+            mock_get.return_value = "/fake/model/path.pt"
 
             # DSRC predicts highest PDR (but still below threshold)
             mock_dsrc = Mock()
@@ -519,9 +519,9 @@ class TestRATSelectionWithMockedModels:
         to the generic max(effective_pdr) fallback among available RATs.
         """
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
-            mock_get.return_value = "/fake/model/path.keras"
+            mock_get.return_value = "/fake/model/path.pt"
 
             # Only DSRC and PC5 models, no 5G
             mock_dsrc = Mock()
@@ -557,9 +557,9 @@ class TestRATSelectionWithMockedModels:
     def test_select_rat_uses_contention_latency_and_tx_interval(self, sample_state):
         """Contention-aware selection should rank by contention latency and respect tx_interval_ms."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
-            mock_get.return_value = "/fake/model/path.keras"
+            mock_get.return_value = "/fake/model/path.pt"
 
             # Both DSRC and 5G pass high PDR, DSRC has slightly lower raw latency
             # than 5G, but heavy 5G queueing vs uncontended DSRC (or vice versa) flips ranking.
@@ -608,7 +608,7 @@ class TestOutcomeReporting:
     def api_instance(self):
         """Create API instance with mocked model loading."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI
@@ -788,7 +788,7 @@ class TestConfidenceComputation:
     def api_instance(self):
         """Create API instance with mocked model loading."""
         with patch("selection.api.get_latest_model") as mock_get, patch(
-            "selection.api.load_model"
+            "selection.api.load_torch_model"
         ) as mock_load:
             mock_get.return_value = None
             from selection.api import RATSelectionAPI

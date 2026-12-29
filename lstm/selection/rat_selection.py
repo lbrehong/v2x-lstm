@@ -26,7 +26,6 @@ import numpy as np
 import scipy.stats as st
 from tabulate import tabulate
 import folium
-from keras.models import load_model
 
 from config import (
     MODEL_DIR,
@@ -44,7 +43,7 @@ from config import (
     create_all_scalers,
 )
 from utils import get_latest_model
-from learning.model import rmse, automatic_train
+from learning.model_torch import load_torch_model, automatic_train_torch
 from learning.data_preprocessing import preprocess_lstm_input
 from selection.file_integration import process_batch
 
@@ -466,13 +465,11 @@ def process_all(input_dir):
         print("___ Preprocessing complete.")
 
         for model_type in MODELS:
-            model_f = load_model(
-                get_latest_model(model_type, rat), custom_objects={"rmse": rmse}
-            )
+            model_f = load_torch_model(get_latest_model(model_type, rat))
 
             print("____________________________________________________")
             print("Automatic retraining.")
-            automatic_train(
+            automatic_train_torch(
                 model_f,
                 X_new,
                 y_new,
@@ -507,15 +504,9 @@ def process_file(input_csv, model_type, output_csv, input_dir):
         df, new=True, rat="dsrc", target_cols=TARGET_COLS, seq_length=TIMESTEPS
     )
 
-    model_dsrc = load_model(
-        get_latest_model(model_type, "dsrc"), custom_objects={"rmse": rmse}
-    )
-    model_cv2x = load_model(
-        get_latest_model(model_type, "pc5"), custom_objects={"rmse": rmse}
-    )
-    model_5g = load_model(
-        get_latest_model(model_type, "5g"), custom_objects={"rmse": rmse}
-    )
+    model_dsrc = load_torch_model(get_latest_model(model_type, "dsrc"))
+    model_cv2x = load_torch_model(get_latest_model(model_type, "pc5"))
+    model_5g = load_torch_model(get_latest_model(model_type, "5g"))
 
     print("GPS Data shape:", df.shape)
     print("First few GPS entries:\n", df[:5])
@@ -916,7 +907,7 @@ if __name__ == "__main__":
                     if model_path is None:
                         print(f"  Warning: no {mt} model found for {rat}, skipping")
                         continue
-                    model_f = load_model(model_path, custom_objects={"rmse": rmse})
+                    model_f = load_torch_model(model_path)
                     latency, pdr = get_predictions(model_f, rat, super_df)
                     super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
                     super_df[f"pred_pdr_{rat}_{mt}"] = pdr

@@ -104,7 +104,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--load",
         default="none",
         help='Model loading: "none"=train fresh (default), '
-        '"existing"=load latest, or path to .keras',
+        '"existing"=load latest, or path to .pt',
     )
     model.add_argument(
         "--epochs",
@@ -294,9 +294,12 @@ def stage_train(args) -> None:
 
     banner(f"Stage 3: Training models ({args.model} for: {' '.join(args.rats)})")
 
-    from learning.main import load_csv_data, prepare_data, train_single_model
-    from learning.model import automatic_train, rmse
-    from keras.models import load_model
+    from learning.main_torch import (
+        load_csv_data,
+        prepare_data,
+        train_single_model_torch,
+    )
+    from learning.model_torch import automatic_train_torch, load_torch_model
     from config import (
         TIMESTEPS,
         EPOCHS,
@@ -307,6 +310,11 @@ def stage_train(args) -> None:
         OUTPUT_DIR,
     )
     from utils import find_files_with_string, get_latest_model, ensure_dir_exists
+
+    if args.seed is not None:
+        from learning.seed import set_torch_seed
+
+        set_torch_seed(args.seed)
 
     ensure_dir_exists(MODEL_DIR)
     ensure_dir_exists(OUTPUT_DIR)
@@ -397,31 +405,32 @@ def stage_train(args) -> None:
                 )
 
             print(f"Loading existing {MODEL_TYPE} model for {rat}...")
-            loaded_path = get_latest_model(MODEL_TYPE, rat)
-            model = load_model(loaded_path, custom_objects={"rmse": rmse})
-            print(f"{MODEL_TYPE.upper()} model loaded: {loaded_path}")
+            model = load_torch_model(model_path)
+            print(f"{MODEL_TYPE.upper()} model loaded: {model_path}")
         else:
             if not do_load:
                 print(f"No model specified, building new {MODEL_TYPE} model...")
             elif not model_path or not os.path.exists(model_path):
                 print(f"No existing model found, building new {MODEL_TYPE} model...")
 
-            model, history = train_single_model(
+            model, history = train_single_model_torch(
                 MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, rat, epochs
             )
 
             with open(
-                os.path.join(OUTPUT_DIR, f"{MODEL_TYPE}_{rat}_training_history.json"),
+                os.path.join(
+                    OUTPUT_DIR, f"{MODEL_TYPE}_{rat}_training_history_pt.json"
+                ),
                 "w",
             ) as f:
-                json.dump(history.history, f)
+                json.dump(history, f)
 
         # Incremental learning
         if X_new_data is not None:
             print("=" * 60)
             print(f"Starting automatic incremental retraining for {MODEL_TYPE}...")
             print("=" * 60)
-            automatic_train(
+            automatic_train_torch(
                 model,
                 X_new_data,
                 y_new_data,
@@ -452,8 +461,7 @@ def stage_selection(args) -> None:
         select_best_rat,
         opportunistic_best_rat,
     )
-    from learning.model import rmse
-    from keras.models import load_model
+    from learning.model_torch import load_torch_model
     from config import RATS, MODELS
     from utils import get_latest_model
 
@@ -474,7 +482,7 @@ def stage_selection(args) -> None:
             if model_path is None:
                 print(f"  Warning: no {mt} model found for {rat}, skipping")
                 continue
-            model_f = load_model(model_path, custom_objects={"rmse": rmse})
+            model_f = load_torch_model(model_path)
             latency, pdr = get_predictions(model_f, rat, super_df)
             super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
             super_df[f"pred_pdr_{rat}_{mt}"] = pdr

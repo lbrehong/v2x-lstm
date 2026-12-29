@@ -14,7 +14,6 @@ import os
 from typing import Optional, Dict, Tuple, List
 import numpy as np
 import pandas as pd
-from keras.models import load_model
 
 from api_types import (
     RATType,
@@ -41,7 +40,7 @@ from config import (
 )
 from queuesim.phy_layer import compute_contention_pdr, compute_contention_latency
 from utils import get_latest_model
-from learning.model import rmse
+from learning.model_torch import load_torch_model
 from learning.data_preprocessing import preprocess_lstm_input
 
 
@@ -106,11 +105,11 @@ class RATSelectionAPI:
         self._load_models()
 
     def _load_models(self) -> None:
-        """Load all RAT models for the specified model type."""
+        """Load all RAT PyTorch models for the specified model type."""
         for rat in ["dsrc", "pc5", "5g"]:
             model_path = get_latest_model(self.model_type, rat, self.model_dir)
             if model_path:
-                self.models[rat] = load_model(model_path, custom_objects={"rmse": rmse})
+                self.models[rat] = load_torch_model(model_path)
                 print(f"Loaded {self.model_type} model for {rat}")
             else:
                 print(f"Warning: No model found for {self.model_type}_{rat}")

@@ -4,8 +4,10 @@ generators, and the EarlyStopping/fit_torch training utilities. Mirrors
 tests/test_model.py (the TensorFlow version) so both backends are covered
 symmetrically.
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import copy
@@ -21,7 +23,7 @@ class TestBuildModelTorch:
     def test_build_lstm_model(self):
         from learning.model_torch import build_model_torch
 
-        model = build_model_torch('lstm', timesteps=10, features=6)
+        model = build_model_torch("lstm", timesteps=10, features=6)
         assert model is not None
         assert model.rnn.input_size == 6
         assert model.rnn.hidden_size == 64
@@ -29,14 +31,14 @@ class TestBuildModelTorch:
     def test_build_gru_model(self):
         from learning.model_torch import build_model_torch
 
-        model = build_model_torch('gru', timesteps=10, features=6)
+        model = build_model_torch("gru", timesteps=10, features=6)
         assert model.rnn.input_size == 6
         assert model.rnn.hidden_size == 64
 
     def test_build_rnn_model(self):
         from learning.model_torch import build_model_torch
 
-        model = build_model_torch('rnn', timesteps=10, features=6)
+        model = build_model_torch("rnn", timesteps=10, features=6)
         assert model.rnn.input_size == 6
         assert model.rnn.hidden_size == 64
 
@@ -44,21 +46,21 @@ class TestBuildModelTorch:
         from learning.model_torch import RATPredictor
 
         with pytest.raises(ValueError, match="Unknown model type"):
-            RATPredictor('transformer', timesteps=10, features=6)
+            RATPredictor("transformer", timesteps=10, features=6)
 
     def test_model_different_features(self):
         from learning.model_torch import build_model_torch
 
-        model_pc5 = build_model_torch('lstm', timesteps=10, features=4)
+        model_pc5 = build_model_torch("lstm", timesteps=10, features=4)
         assert model_pc5.rnn.input_size == 4
 
-        model_5g = build_model_torch('lstm', timesteps=10, features=6)
+        model_5g = build_model_torch("lstm", timesteps=10, features=6)
         assert model_5g.rnn.input_size == 6
 
     def test_model_prediction_shape(self):
         from learning.model_torch import build_model_torch
 
-        model = build_model_torch('lstm', timesteps=10, features=6)
+        model = build_model_torch("lstm", timesteps=10, features=6)
         dummy_input = torch.rand(5, 10, 6)
         with torch.no_grad():
             latency, pdr = model(dummy_input)
@@ -70,7 +72,7 @@ class TestBuildModelTorch:
         """Sigmoid outputs must lie in [0, 1]."""
         from learning.model_torch import build_model_torch
 
-        model = build_model_torch('lstm', timesteps=10, features=6)
+        model = build_model_torch("lstm", timesteps=10, features=6)
         dummy_input = torch.rand(5, 10, 6)
         with torch.no_grad():
             latency, pdr = model(dummy_input)
@@ -112,7 +114,7 @@ class TestTorchDataStreamGenerator:
         from learning.model_torch import TorchDataStreamGenerator
 
         X = np.random.rand(100, 10, 6)
-        y_dict = {'latency_ms': np.random.rand(100), 'pdr': np.random.rand(100)}
+        y_dict = {"latency_ms": np.random.rand(100), "pdr": np.random.rand(100)}
         gen = TorchDataStreamGenerator(X, y_dict, batch_size=10)
 
         assert gen.X_data is X
@@ -123,7 +125,7 @@ class TestTorchDataStreamGenerator:
         from learning.model_torch import TorchDataStreamGenerator
 
         X = np.random.rand(100, 10, 6)
-        y_dict = {'latency_ms': np.random.rand(100), 'pdr': np.random.rand(100)}
+        y_dict = {"latency_ms": np.random.rand(100), "pdr": np.random.rand(100)}
 
         gen = TorchDataStreamGenerator(X, y_dict, batch_size=10)
         assert len(gen) == 10
@@ -136,19 +138,19 @@ class TestTorchDataStreamGenerator:
 
         np.random.seed(42)
         X = np.random.rand(100, 10, 6)
-        y_dict = {'latency_ms': np.random.rand(100), 'pdr': np.random.rand(100)}
+        y_dict = {"latency_ms": np.random.rand(100), "pdr": np.random.rand(100)}
         gen = TorchDataStreamGenerator(X, y_dict, batch_size=10)
 
         batch_x, batch_y = gen[0]
         assert batch_x.shape == (10, 10, 6)
-        assert batch_y['latency_ms'].shape == (10,)
-        assert batch_y['pdr'].shape == (10,)
+        assert batch_y["latency_ms"].shape == (10,)
+        assert batch_y["pdr"].shape == (10,)
 
     def test_generator_last_batch(self):
         from learning.model_torch import TorchDataStreamGenerator
 
         X = np.random.rand(95, 10, 6)
-        y_dict = {'latency_ms': np.random.rand(95), 'pdr': np.random.rand(95)}
+        y_dict = {"latency_ms": np.random.rand(95), "pdr": np.random.rand(95)}
         gen = TorchDataStreamGenerator(X, y_dict, batch_size=10)
 
         batch_x, batch_y = gen[len(gen) - 1]
@@ -189,8 +191,10 @@ class TestEarlyStoppingTorch:
     def test_restores_best_weights_even_without_patience_trigger(self):
         from learning.model_torch import build_model_torch, EarlyStopping
 
-        model = build_model_torch('lstm', timesteps=5, features=3)
-        early_stopping = EarlyStopping(monitor='loss', patience=5, restore_best_weights=True)
+        model = build_model_torch("lstm", timesteps=5, features=3)
+        early_stopping = EarlyStopping(
+            monitor="loss", patience=5, restore_best_weights=True
+        )
         early_stopping.set_model(model)
         early_stopping.on_train_begin()
 
@@ -211,8 +215,8 @@ class TestEarlyStoppingTorch:
     def test_stops_after_patience_exceeded(self):
         from learning.model_torch import build_model_torch, EarlyStopping
 
-        model = build_model_torch('lstm', timesteps=5, features=3)
-        early_stopping = EarlyStopping(monitor='loss', patience=2)
+        model = build_model_torch("lstm", timesteps=5, features=3)
+        early_stopping = EarlyStopping(monitor="loss", patience=2)
         early_stopping.set_model(model)
         early_stopping.on_train_begin()
 
@@ -233,12 +237,16 @@ class TestFitTorch:
         from learning.model_torch import build_model_torch, fit_torch
 
         np.random.seed(0)
-        model = build_model_torch('lstm', timesteps=5, features=3)
+        model = build_model_torch("lstm", timesteps=5, features=3)
         X = np.random.rand(64, 5, 3).astype(np.float32)
-        y = {"latency_ms": np.random.rand(64).astype(np.float32),
-             "pdr": np.random.rand(64).astype(np.float32)}
+        y = {
+            "latency_ms": np.random.rand(64).astype(np.float32),
+            "pdr": np.random.rand(64).astype(np.float32),
+        }
 
-        history = fit_torch(model, X, y, epochs=3, batch_size=16, validation_split=0.25, verbose=0)
+        history = fit_torch(
+            model, X, y, epochs=3, batch_size=16, validation_split=0.25, verbose=0
+        )
 
         assert "loss" in history and len(history["loss"]) == 3
         assert "val_loss" in history and len(history["val_loss"]) == 3
@@ -257,11 +265,56 @@ class TestFitTorch:
         y_lat = np.arange(n).astype(np.float32)
         y_pdr = np.arange(n).astype(np.float32) * 2
 
-        X_tr, y_tr_lat, y_tr_pdr, X_val, y_val_lat, y_val_pdr = keras_style_validation_split(
-            X, y_lat, y_pdr, validation_split=0.25)
+        X_tr, y_tr_lat, y_tr_pdr, X_val, y_val_lat, y_val_pdr = (
+            keras_style_validation_split(X, y_lat, y_pdr, validation_split=0.25)
+        )
 
         assert len(X_val) == 5
         assert len(X_tr) == 15
         np.testing.assert_array_equal(X_val[:, 0, 0], X[-5:, 0, 0])
         np.testing.assert_array_equal(X_tr[:, 0, 0], X[:15, 0, 0])
         np.testing.assert_array_equal(y_val_lat, y_lat[-5:])
+
+    def test_predict_and_evaluate_and_grad_clip(self):
+        """RATPredictor.predict, evaluate_torch, and fit_torch(clip_grad_norm) work end-to-end."""
+        from learning.model_torch import build_model_torch, evaluate_torch, fit_torch
+
+        np.random.seed(1)
+        model = build_model_torch("lstm", timesteps=5, features=4)
+        X = np.random.rand(18, 5, 4).astype(np.float32)
+        y = {
+            "latency_ms": np.random.rand(18).astype(np.float32),
+            "pdr": np.random.rand(18).astype(np.float32),
+        }
+
+        preds = model.predict(X, batch_size=8)
+        assert isinstance(preds, list) and len(preds) == 2
+        assert preds[0].shape == (18, 1)
+        assert preds[1].shape == (18, 1)
+        assert np.all((preds[0] >= 0.0) & (preds[0] <= 1.0))
+        assert np.all((preds[1] >= 0.0) & (preds[1] <= 1.0))
+
+        metrics = evaluate_torch(model, X, y, batch_size=8)
+        for key in (
+            "loss",
+            "latency_ms_loss",
+            "pdr_loss",
+            "latency_ms_rmse",
+            "pdr_rmse",
+        ):
+            assert key in metrics and metrics[key] >= 0.0
+        assert metrics["loss"] == pytest.approx(
+            metrics["latency_ms_loss"] + 1.5 * metrics["pdr_loss"], abs=1e-6
+        )
+
+        hist = fit_torch(
+            model,
+            X,
+            y,
+            epochs=2,
+            batch_size=8,
+            validation_split=0.2,
+            verbose=0,
+            clip_grad_norm=1.0,
+        )
+        assert len(hist["loss"]) == 2

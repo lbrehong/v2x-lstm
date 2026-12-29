@@ -13,6 +13,7 @@ ordering. A rel_error near that floor means the port is faithful; a jump of
 several orders of magnitude at a specific stage of the chain indicates a
 real bug at that stage.
 """
+
 import os
 
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
@@ -23,6 +24,7 @@ import numpy as np
 def force_cpu_torch():
     """Call before building/running PyTorch models in validation scripts."""
     import torch
+
     torch.set_num_threads(max(1, os.cpu_count() or 1))
     return torch.device("cpu")
 
@@ -35,6 +37,16 @@ def rel_error(tf_val, pt_val, eps=1e-8):
     return np.abs(tf_val - pt_val) / denom
 
 
+def force_cpu_tf():
+    """Disable GPU/Metal devices in TensorFlow (CUDA_VISIBLE_DEVICES does not disable Apple Metal)."""
+    import tensorflow as tf
+
+    try:
+        tf.config.set_visible_devices([], "GPU")
+    except RuntimeError:
+        pass
+
+
 def build_model_pair(model_type, rat, timesteps, features, seed):
     """
     Build a TF model (seeded) and a PyTorch model with transplanted, identical weights.
@@ -45,6 +57,7 @@ def build_model_pair(model_type, rat, timesteps, features, seed):
     from learning.weight_transfer import build_tf_model_with_seed, transplant
     from learning.model_torch import build_model_torch
 
+    force_cpu_tf()
     tf_model = build_tf_model_with_seed(model_type, timesteps, features, seed)
     torch_model = build_model_torch(model_type, timesteps, features)
     torch_model.to(force_cpu_torch())
@@ -98,10 +111,19 @@ def _build_torch_cell(rnn_module, model_type, features):
 def _forward_chain_tf(tf_model, model_type, x):
     import keras
 
-    rnn_layer = next(layer for layer in tf_model.layers
-                      if isinstance(layer, (keras.layers.LSTM, keras.layers.GRU, keras.layers.SimpleRNN)))
-    dense_layer = next(layer for layer in tf_model.layers
-                        if isinstance(layer, keras.layers.Dense) and layer.name not in ("latency_ms", "pdr"))
+    rnn_layer = next(
+        layer
+        for layer in tf_model.layers
+        if isinstance(
+            layer, (keras.layers.LSTM, keras.layers.GRU, keras.layers.SimpleRNN)
+        )
+    )
+    dense_layer = next(
+        layer
+        for layer in tf_model.layers
+        if isinstance(layer, keras.layers.Dense)
+        and layer.name not in ("latency_ms", "pdr")
+    )
     latency_layer = tf_model.get_layer("latency_ms")
     pdr_layer = tf_model.get_layer("pdr")
 
@@ -139,8 +161,10 @@ def _forward_chain_tf(tf_model, model_type, x):
         "cell_states": np.stack(cell_states, axis=1) if cell_states else None,
         "last_hidden": last_hidden,
         "dense_out": dense_out,
-        "latency_pre": lat_pre, "latency_post": lat_post,
-        "pdr_pre": pdr_pre, "pdr_post": pdr_post,
+        "latency_pre": lat_pre,
+        "latency_post": lat_post,
+        "pdr_pre": pdr_pre,
+        "pdr_post": pdr_post,
         "prediction": np.concatenate([lat_post, pdr_post], axis=-1),
     }
 
@@ -188,8 +212,10 @@ def _forward_chain_torch(torch_model, model_type, x):
         "cell_states": np.stack(cell_states, axis=1) if cell_states else None,
         "last_hidden": last_hidden,
         "dense_out": dense_out,
-        "latency_pre": lat_pre, "latency_post": lat_post,
-        "pdr_pre": pdr_pre, "pdr_post": pdr_post,
+        "latency_pre": lat_pre,
+        "latency_post": lat_post,
+        "pdr_pre": pdr_pre,
+        "pdr_post": pdr_post,
         "prediction": np.concatenate([lat_post, pdr_post], axis=-1),
     }
 

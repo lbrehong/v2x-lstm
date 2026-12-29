@@ -75,7 +75,7 @@ Model options:
   --model TYPE          Model architecture: lstm, gru, rnn (default: lstm)
   --rats "r1 r2 ..."    RATs to train: "5g pc5 dsrc" (default: all three)
   --load MODE           Model loading: "none" = train fresh, "existing" = latest,
-                        or a path to a specific .keras file (default: auto-detect)
+                        or a path to a specific .pt file (default: auto-detect)
   --epochs N            Training epochs (default: 100)
 
 Feedback loop options:
@@ -180,7 +180,8 @@ if [[ "$SKIP_TRAINING" == false ]]; then
     for rat in $RATS; do
         echo "---- Training $MODEL for $rat ----"
 
-        CMD=(python -m learning.main --rat "$rat" --model "$MODEL")
+        CMD=(python -m learning.main_torch --rat "$rat" --model "$MODEL")
+        [[ -n "$SEED" ]] && CMD+=(--seed "$SEED")
 
         # Data source
         if [[ -n "$NPZ" ]]; then

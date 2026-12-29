@@ -340,118 +340,106 @@ class TestSimulateTx:
 
 
 class TestRetrainModel:
-    """Tests for _retrain_model helper."""
+    """Tests for PyTorch _retrain_model helper."""
 
-    def _make_retrain_mock(
-        self, rat, n_samples, n_features, model_type="lstm", eval_return=None
-    ):
-        """Build mock model + api with all fields needed by _retrain_model."""
+    def _make_real_retrain_setup(self, rat, n_samples, n_features, model_type="lstm"):
+        """Build a real tiny PyTorch RATPredictor + minimal API wrapper."""
         from config import create_latency_scaler
+        from learning.model_torch import build_model_torch
 
-        eval_return = eval_return or [0.05, 0.02, 0.03, 0.01, 0.01]
-        mock_model = Mock()
-        mock_model.evaluate.return_value = eval_return
-        mock_history = Mock()
-        mock_history.history = {
-            "loss": [0.04],
-            "latency_ms_loss": [0.015],
-            "pdr_loss": [0.025],
-            "latency_ms_rmse": [0.008],
-            "pdr_rmse": [0.009],
-            "val_loss": [0.06],
-            "val_latency_ms_loss": [0.025],
-            "val_pdr_loss": [0.035],
-            "val_latency_ms_rmse": [0.012],
-            "val_pdr_rmse": [0.015],
-        }
-        mock_model.fit.return_value = mock_history
-        mock_model.save = Mock()
-        mock_model.optimizer = Mock()
-        mock_model.optimizer.learning_rate = 0.001
-        mock_model.predict.return_value = [
-            np.full((n_samples, 1), 0.1, dtype=np.float32),
-            np.full((n_samples, 1), 0.8, dtype=np.float32),
-        ]
+        np.random.seed(42)
+        model = build_model_torch(model_type, TIMESTEPS, n_features)
 
         mock_api = Mock()
-        mock_api.models = {rat: mock_model}
+        mock_api.models = {rat: model}
         mock_api.model_type = model_type
-        mock_api.latency_scaler = create_latency_scaler()
+        mock_api.latency_scaler = create_latency_scaler(rat)
 
         x = np.random.rand(n_samples, TIMESTEPS, n_features).astype(np.float32)
         y_lat = np.random.rand(n_samples).astype(np.float32)
         y_pdr = np.random.rand(n_samples).astype(np.float32)
-        return mock_api, mock_model, x, y_lat, y_pdr
+        return mock_api, model, x, y_lat, y_pdr
 
     def test_retrain_appends_to_log(self):
         """_retrain_model should append one entry to retrain_log with all metrics."""
         from scripts.feedback_loop import _retrain_model
 
-        mock_api, _, x, y_lat, y_pdr = self._make_retrain_mock("pc5", 10, 4)
+        mock_api, _, x, y_lat, y_pdr = self._make_real_retrain_setup("pc5", 20, 4)
         retrain_log = []
 
-        with patch("scripts.feedback_loop.MODEL_DIR", "/tmp/test_models"):
-            _retrain_model(
-                mock_api, "pc5", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log
-            )
+        _retrain_model(
+            mock_api, "pc5", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log
+        )
 
         assert len(retrain_log) == 1
         entry = retrain_log[0]
         assert entry["cycle"] == 1
         assert entry["rat"] == "pc5"
-        assert entry["n_samples"] == 10
-        assert entry["loss_before"] == pytest.approx(0.05)
-        assert entry["loss_after"] == pytest.approx(0.04)
-        assert "pdr_mae" in entry
-        # Timing and learning rate
+        assert entry["n_samples"] == 20
+        assert entry["loss_before"] >= 0
+        assert entry["loss_after"] >= 0
         assert entry["train_time_s"] >= 0
         assert entry["learning_rate"] == pytest.approx(0.001)
-        # Per-head before metrics
-        assert entry["latency_loss_before"] == pytest.approx(0.02)
-        assert entry["pdr_loss_before"] == pytest.approx(0.03)
-        assert entry["latency_rmse_before"] == pytest.approx(0.01)
-        assert entry["pdr_rmse_before"] == pytest.approx(0.01)
-        # Per-head after metrics
-        assert entry["latency_loss_after"] == pytest.approx(0.015)
-        assert entry["pdr_loss_after"] == pytest.approx(0.025)
-        # Validation metrics
-        assert entry["val_loss"] == pytest.approx(0.06)
-        assert entry["val_latency_loss"] == pytest.approx(0.025)
-        assert entry["val_pdr_loss"] == pytest.approx(0.035)
-        # Prediction accuracy snapshot
+        assert entry["latency_loss_before"] >= 0
+        assert entry["pdr_loss_before"] >= 0
+        assert entry["latency_rmse_before"] >= 0
+        assert entry["pdr_rmse_before"] >= 0
+        assert entry["latency_loss_after"] >= 0
+        assert entry["pdr_loss_after"] >= 0
+        assert entry["val_loss"] is not None
+        assert entry["val_latency_loss"] is not None
+        assert entry["val_pdr_loss"] is not None
         assert entry["latency_mae_ms"] >= 0
         assert entry["pdr_mae"] >= 0
 
     def test_retrain_calls_fit_not_save(self):
-        """_retrain_model should call model.fit but not save (save happens at end of loop)."""
+        """_retrain_model should train in-place and not save (save happens at end of loop)."""
         from scripts.feedback_loop import _retrain_model
 
-        mock_api, mock_model, x, y_lat, y_pdr = self._make_retrain_mock(
-            "dsrc", 5, 6, model_type="gru"
+        mock_api, _, x, y_lat, y_pdr = self._make_real_retrain_setup(
+            "dsrc", 16, 6, model_type="gru"
         )
 
-        _retrain_model(mock_api, "dsrc", x, y_lat, y_pdr, cycle=2, retrain_log=[])
+        with patch("scripts.feedback_loop.save_torch_model") as mock_save:
+            _retrain_model(mock_api, "dsrc", x, y_lat, y_pdr, cycle=2, retrain_log=[])
 
-        mock_model.fit.assert_called_once()
-        mock_model.save.assert_not_called()
+        mock_save.assert_not_called()
 
-    def test_retrain_evaluate_scalar(self):
-        """_retrain_model should handle evaluate returning a scalar."""
+    def test_retrain_rolls_back_on_loss_spike(self):
+        """_retrain_model should restore state_dict if post-retrain loss spikes >2x."""
+        import copy
         from scripts.feedback_loop import _retrain_model
 
-        mock_api, _, x, y_lat, y_pdr = self._make_retrain_mock(
-            "5g", 3, 6, eval_return=0.07
-        )  # scalar, not list
+        mock_api, model, x, y_lat, y_pdr = self._make_real_retrain_setup("5g", 20, 6)
+        initial_weights = copy.deepcopy(model.state_dict())
         retrain_log = []
 
-        with patch("scripts.feedback_loop.MODEL_DIR", "/tmp/test_models"):
+        # Force evaluate_torch to report a 3x loss spike after training
+        eval_returns = [
+            {
+                "loss": 0.05,
+                "latency_ms_loss": 0.02,
+                "pdr_loss": 0.02,
+                "latency_ms_rmse": 0.14,
+                "pdr_rmse": 0.14,
+            },
+            {
+                "loss": 0.15,
+                "latency_ms_loss": 0.06,
+                "pdr_loss": 0.06,
+                "latency_ms_rmse": 0.24,
+                "pdr_rmse": 0.24,
+            },
+        ]
+
+        with patch("scripts.feedback_loop.evaluate_torch", side_effect=eval_returns):
             _retrain_model(
                 mock_api, "5g", x, y_lat, y_pdr, cycle=1, retrain_log=retrain_log
             )
 
-        assert retrain_log[0]["loss_before"] == pytest.approx(0.07)
-        # Per-head before metrics should be None for scalar evaluate
-        assert retrain_log[0]["latency_loss_before"] is None
+        assert retrain_log[0]["rolled_back"] is True
+        for k, v in initial_weights.items():
+            assert np.allclose(model.state_dict()[k].numpy(), v.numpy())
 
 
 # ---------------------------------------------------------------------------
@@ -1837,6 +1825,8 @@ class TestFeedbackLoopCausalityAndPerturbation:
         ), patch(
             "scripts.feedback_loop._retrain_model", side_effect=fake_retrain
         ), patch(
+            "scripts.feedback_loop.save_torch_model"
+        ), patch(
             "config.OUTPUT_DIR", output_dir
         ), patch(
             "scripts.feedback_loop.MODEL_DIR", model_dir
@@ -2006,6 +1996,8 @@ class TestFeedbackLoopCausalityAndPerturbation:
             "scripts.feedback_loop.RATSelectionAPI", return_value=real_api
         ), patch(
             "scripts.feedback_loop._retrain_model", side_effect=fake_retrain
+        ), patch(
+            "scripts.feedback_loop.save_torch_model"
         ), patch(
             "scripts.feedback_loop.run_multi_vehicle_loop",
             side_effect=single_pass_guard,

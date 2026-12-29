@@ -1,6 +1,7 @@
 """
 Tests for utils.py - Utility functions for file discovery and model loading.
 """
+
 import pytest
 import os
 import tempfile
@@ -61,29 +62,29 @@ class TestGetLatestModel:
     """Tests for the get_latest_model function."""
 
     def test_get_latest_model_single_file(self, tmp_path):
-        """Should return the only matching model file."""
-        (tmp_path / "lstm_5g_1000000.keras").touch()
+        """Should return the only matching model file (default .pt)."""
+        (tmp_path / "lstm_5g_1000000.pt").touch()
 
         result = get_latest_model("lstm", "5g", str(tmp_path))
 
         assert result is not None
-        assert "lstm_5g_1000000.keras" in result
+        assert "lstm_5g_1000000.pt" in result
 
     def test_get_latest_model_multiple_files(self, tmp_path):
         """Should return the model with highest timestamp."""
-        (tmp_path / "lstm_5g_1000000.keras").touch()
-        (tmp_path / "lstm_5g_1500000.keras").touch()
-        (tmp_path / "lstm_5g_1200000.keras").touch()
+        (tmp_path / "lstm_5g_1000000.pt").touch()
+        (tmp_path / "lstm_5g_1500000.pt").touch()
+        (tmp_path / "lstm_5g_1200000.pt").touch()
 
         result = get_latest_model("lstm", "5g", str(tmp_path))
 
         assert result is not None
-        assert "lstm_5g_1500000.keras" in result
+        assert "lstm_5g_1500000.pt" in result
 
     def test_get_latest_model_no_matching_files(self, tmp_path):
         """Should return None when no files match the pattern."""
-        (tmp_path / "gru_5g_1000000.keras").touch()
-        (tmp_path / "lstm_pc5_1000000.keras").touch()
+        (tmp_path / "gru_5g_1000000.pt").touch()
+        (tmp_path / "lstm_pc5_1000000.pt").touch()
 
         result = get_latest_model("lstm", "5g", str(tmp_path))
 
@@ -97,42 +98,53 @@ class TestGetLatestModel:
 
     def test_get_latest_model_different_rats(self, tmp_path):
         """Should distinguish between different RAT types."""
-        (tmp_path / "lstm_5g_1000000.keras").touch()
-        (tmp_path / "lstm_pc5_2000000.keras").touch()  # Higher timestamp but different RAT
-        (tmp_path / "lstm_dsrc_1500000.keras").touch()
+        (tmp_path / "lstm_5g_1000000.pt").touch()
+        (tmp_path / "lstm_pc5_2000000.pt").touch()  # Higher timestamp but different RAT
+        (tmp_path / "lstm_dsrc_1500000.pt").touch()
 
         result_5g = get_latest_model("lstm", "5g", str(tmp_path))
         result_pc5 = get_latest_model("lstm", "pc5", str(tmp_path))
         result_dsrc = get_latest_model("lstm", "dsrc", str(tmp_path))
 
-        assert "lstm_5g_1000000.keras" in result_5g
-        assert "lstm_pc5_2000000.keras" in result_pc5
-        assert "lstm_dsrc_1500000.keras" in result_dsrc
+        assert "lstm_5g_1000000.pt" in result_5g
+        assert "lstm_pc5_2000000.pt" in result_pc5
+        assert "lstm_dsrc_1500000.pt" in result_dsrc
 
     def test_get_latest_model_different_model_types(self, tmp_path):
         """Should distinguish between different model types."""
-        (tmp_path / "lstm_5g_1000000.keras").touch()
-        (tmp_path / "gru_5g_2000000.keras").touch()
-        (tmp_path / "rnn_5g_1500000.keras").touch()
+        (tmp_path / "lstm_5g_1000000.pt").touch()
+        (tmp_path / "gru_5g_2000000.pt").touch()
+        (tmp_path / "rnn_5g_1500000.pt").touch()
 
         result_lstm = get_latest_model("lstm", "5g", str(tmp_path))
         result_gru = get_latest_model("gru", "5g", str(tmp_path))
         result_rnn = get_latest_model("rnn", "5g", str(tmp_path))
 
-        assert "lstm_5g_1000000.keras" in result_lstm
-        assert "gru_5g_2000000.keras" in result_gru
-        assert "rnn_5g_1500000.keras" in result_rnn
+        assert "lstm_5g_1000000.pt" in result_lstm
+        assert "gru_5g_2000000.pt" in result_gru
+        assert "rnn_5g_1500000.pt" in result_rnn
 
     def test_get_latest_model_ignores_non_matching_format(self, tmp_path):
         """Should ignore files that don't match the expected naming pattern."""
-        (tmp_path / "lstm_5g_1000000.keras").touch()
-        (tmp_path / "lstm_5g_invalid.keras").touch()  # No timestamp
-        (tmp_path / "lstm_5g.keras").touch()  # No timestamp
+        (tmp_path / "lstm_5g_1000000.pt").touch()
+        (tmp_path / "lstm_5g_invalid.pt").touch()  # No timestamp
+        (tmp_path / "lstm_5g.pt").touch()  # No timestamp
 
         result = get_latest_model("lstm", "5g", str(tmp_path))
 
         assert result is not None
-        assert "lstm_5g_1000000.keras" in result
+        assert "lstm_5g_1000000.pt" in result
+
+    def test_get_latest_model_explicit_keras_extension(self, tmp_path):
+        """Should still find legacy .keras models when extension='keras' is passed."""
+        (tmp_path / "lstm_5g_1000000.keras").touch()
+        (tmp_path / "lstm_5g_2000000.pt").touch()
+
+        result_keras = get_latest_model("lstm", "5g", str(tmp_path), extension="keras")
+        result_pt = get_latest_model("lstm", "5g", str(tmp_path))
+
+        assert "lstm_5g_1000000.keras" in result_keras
+        assert "lstm_5g_2000000.pt" in result_pt
 
 
 class TestEnsureDirExists:

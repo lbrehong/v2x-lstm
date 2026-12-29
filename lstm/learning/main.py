@@ -11,11 +11,14 @@ Usage:
     python -m learning.main --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --data /path/to/logs
     python -m learning.main --rat <5g|pc5|dsrc> --model <lstm|gru|rnn> --npz /path/to/preprocessed.npz
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 import time
@@ -36,8 +39,14 @@ from keras.models import load_model
 
 import config
 from config import (
-    TIMESTEPS, EPOCHS, BATCH_SIZE, VALIDATION_SPLIT,
-    get_tx_interval_ms, PDR_WINDOW, TARGET_COLS, MODEL_DIR,
+    TIMESTEPS,
+    EPOCHS,
+    BATCH_SIZE,
+    VALIDATION_SPLIT,
+    get_tx_interval_ms,
+    PDR_WINDOW,
+    TARGET_COLS,
+    MODEL_DIR,
     FEATURES_COUNT,
 )
 from utils import find_files_with_string, get_latest_model, ensure_dir_exists
@@ -71,14 +80,29 @@ class MetricsLogger(Callback):
 
     def on_train_begin(self, logs=None):
         """Create CSV file with header at training start."""
-        filepath = os.path.join(config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log.csv")
-        with open(filepath, mode='w', newline='') as file:
+        filepath = os.path.join(
+            config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log.csv"
+        )
+        with open(filepath, mode="w", newline="") as file:
             writer = csv.writer(file)
-            writer.writerow(["Epoch", "Time (seconds)",
-                             "Train Loss (Latency)", "Train Loss (PDR)", "Total Train Loss",
-                             "Val Loss (Latency)", "Val Loss (PDR)", "Total Val Loss",
-                             "Train RMSE (Latency)", "Train RMSE (PDR)", "Total Train RMSE",
-                             "Val RMSE (Latency)", "Val RMSE (PDR)", "Total Val RMSE"])
+            writer.writerow(
+                [
+                    "Epoch",
+                    "Time (seconds)",
+                    "Train Loss (Latency)",
+                    "Train Loss (PDR)",
+                    "Total Train Loss",
+                    "Val Loss (Latency)",
+                    "Val Loss (PDR)",
+                    "Total Val Loss",
+                    "Train RMSE (Latency)",
+                    "Train RMSE (PDR)",
+                    "Total Train RMSE",
+                    "Val RMSE (Latency)",
+                    "Val RMSE (PDR)",
+                    "Total Val RMSE",
+                ]
+            )
 
     def on_epoch_begin(self, epoch, logs=None):
         """Record epoch start time for duration tracking."""
@@ -107,32 +131,74 @@ class MetricsLogger(Callback):
         total_val_rmse = np.sqrt(total_val_loss) if total_val_loss else None
 
         # Append metrics to CSV
-        filepath = os.path.join(config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log.csv")
-        with open(filepath, mode='a', newline='') as file:
+        filepath = os.path.join(
+            config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log.csv"
+        )
+        with open(filepath, mode="a", newline="") as file:
             writer = csv.writer(file)
-            writer.writerow([
-                epoch + 1, epoch_time,
-                train_loss_latency, train_loss_pdr, total_train_loss,
-                val_loss_latency, val_loss_pdr, total_val_loss,
-                train_rmse_latency, train_rmse_pdr, total_train_rmse,
-                val_rmse_latency, val_rmse_pdr, total_val_rmse
-            ])
+            writer.writerow(
+                [
+                    epoch + 1,
+                    epoch_time,
+                    train_loss_latency,
+                    train_loss_pdr,
+                    total_train_loss,
+                    val_loss_latency,
+                    val_loss_pdr,
+                    total_val_loss,
+                    train_rmse_latency,
+                    train_rmse_pdr,
+                    total_train_rmse,
+                    val_rmse_latency,
+                    val_rmse_pdr,
+                    total_val_rmse,
+                ]
+            )
 
 
 def parse_args():
     """Parse command-line arguments for model training."""
-    parser = argparse.ArgumentParser(description="LSTM/GRU/RNN Model Training and Prediction for RAT Selection")
-    parser.add_argument('--npz', type=str, help="Path to preprocessed NPZ archive (skips CSV processing)")
-    parser.add_argument('--data', type=str, help="Path to folder containing training CSV log files")
-    parser.add_argument('--new_data', type=str, help="Path to folder containing new data for incremental learning")
-    parser.add_argument('--rat', type=str, required=True, choices=['5g', 'pc5', 'dsrc'],
-                        help="RAT type: 5g (5G SA), pc5 (C-V2X PC5), or dsrc")
-    parser.add_argument("--load", type=str,
-                        help="Model path to load, empty for most recent, or 'none' to train from scratch")
-    parser.add_argument("--epochs", type=int, help="Number of training epochs (default: 100)")
-    parser.add_argument("--model", type=str, required=True, choices=['lstm', 'gru', 'rnn'],
-                        help="RNN architecture type: lstm, gru, or rnn (SimpleRNN)")
-    parser.add_argument("--seed", type=int, help="Random seed for reproducible training")
+    parser = argparse.ArgumentParser(
+        description="LSTM/GRU/RNN Model Training and Prediction for RAT Selection"
+    )
+    parser.add_argument(
+        "--npz",
+        type=str,
+        help="Path to preprocessed NPZ archive (skips CSV processing)",
+    )
+    parser.add_argument(
+        "--data", type=str, help="Path to folder containing training CSV log files"
+    )
+    parser.add_argument(
+        "--new_data",
+        type=str,
+        help="Path to folder containing new data for incremental learning",
+    )
+    parser.add_argument(
+        "--rat",
+        type=str,
+        required=True,
+        choices=["5g", "pc5", "dsrc"],
+        help="RAT type: 5g (5G SA), pc5 (C-V2X PC5), or dsrc",
+    )
+    parser.add_argument(
+        "--load",
+        type=str,
+        help="Model path to load, empty for most recent, or 'none' to train from scratch",
+    )
+    parser.add_argument(
+        "--epochs", type=int, help="Number of training epochs (default: 100)"
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        required=True,
+        choices=["lstm", "gru", "rnn"],
+        help="RNN architecture type: lstm, gru, or rnn (SimpleRNN)",
+    )
+    parser.add_argument(
+        "--seed", type=int, help="Random seed for reproducible training"
+    )
     return parser.parse_args()
 
 
@@ -156,7 +222,9 @@ def load_csv_data(base_path, file_list, pdr_window, tx_interval):
         df_part["tx_latitude"] = df_part["tx_latitude"].interpolate().bfill()
         df_part["tx_longitude"] = df_part["tx_longitude"].interpolate().bfill()
         print("Computing rolling PDR...")
-        df_part = compute_pdr_rolling(df_part, "tx_timestamp_ms", pdr_window, tx_interval)
+        df_part = compute_pdr_rolling(
+            df_part, "tx_timestamp_ms", pdr_window, tx_interval
+        )
         dfs.append(df_part)
     return pd.concat(dfs, ignore_index=True)
 
@@ -183,20 +251,26 @@ def prepare_data(df, df_new, rat, data_npz, output_dir):
         X_new_data = data["x_new_data"] if "x_new_data" in data else None
         y_new_data = data["y_new_data"] if "y_new_data" in data else None
         if X_new_data is not None:
-            print(f"Loaded preprocessed data: {X_train.shape[0]} training, {X_new_data.shape[0]} new samples")
+            print(
+                f"Loaded preprocessed data: {X_train.shape[0]} training, {X_new_data.shape[0]} new samples"
+            )
         else:
-            print(f"Loaded preprocessed data: {X_train.shape[0]} training samples (no new data)")
+            print(
+                f"Loaded preprocessed data: {X_train.shape[0]} training samples (no new data)"
+            )
     else:
         print("Starting data preprocessing...")
         print("Processing training set...")
         (X_train, y_train, scalers) = preprocess_lstm_input(
-            df, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS)
+            df, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS
+        )
 
         X_new_data, y_new_data = None, None
         if df_new is not None:
             print("Processing new data set...")
             (X_new_data, y_new_data, scalers) = preprocess_lstm_input(
-                df_new, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS)
+                df_new, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS
+            )
         print("Preprocessing complete.")
 
         npz_path = os.path.join(output_dir, f"{rat}_lstm_data.npz")
@@ -210,7 +284,9 @@ def prepare_data(df, df_new, rat, data_npz, output_dir):
     return X_train, y_train, X_new_data, y_new_data
 
 
-def train_single_model(model_type, timesteps, features, X_train, y_train_dict, rat, epochs):
+def train_single_model(
+    model_type, timesteps, features, X_train, y_train_dict, rat, epochs
+):
     """
     Build, train, and save a single model architecture.
 
@@ -232,10 +308,18 @@ def train_single_model(model_type, timesteps, features, X_train, y_train_dict, r
 
     model = build_model(model_type, timesteps, features)
     metrics_logger = MetricsLogger(model_type, rat)
-    early_stopping = EarlyStopping(monitor='loss', patience=5, restore_best_weights=True)
-    history = model.fit(X_train, y_train_dict, epochs=epochs, batch_size=BATCH_SIZE,
-                        callbacks=[metrics_logger, early_stopping],
-                        validation_split=VALIDATION_SPLIT, verbose=1)
+    early_stopping = EarlyStopping(
+        monitor="loss", patience=5, restore_best_weights=True
+    )
+    history = model.fit(
+        X_train,
+        y_train_dict,
+        epochs=epochs,
+        batch_size=BATCH_SIZE,
+        callbacks=[metrics_logger, early_stopping],
+        validation_split=VALIDATION_SPLIT,
+        verbose=1,
+    )
 
     save_path = os.path.join(MODEL_DIR, f"{model_type}_{rat}_{int(time.time())}.keras")
     model.save(save_path)
@@ -253,6 +337,7 @@ def main():
 
     if args.seed is not None:
         from learning.seed import set_tf_seed
+
         set_tf_seed(args.seed)
 
     PATH = args.data
@@ -291,7 +376,7 @@ def main():
         MODEL_PATH = os.path.join(MODEL_DIR, os.path.basename(args.load))
         LOAD = True
     else:
-        existing = get_latest_model(MODEL_TYPE, RAT)
+        existing = get_latest_model(MODEL_TYPE, RAT, extension="keras")
         if existing:
             MODEL_PATH = existing
             LOAD = True
@@ -308,26 +393,31 @@ def main():
 
     # Prepare training data
     X_train, y_train, X_new_data, y_new_data = prepare_data(
-        df, df_new, RAT, DATA_NPZ, config.OUTPUT_DIR)
+        df, df_new, RAT, DATA_NPZ, config.OUTPUT_DIR
+    )
 
     # Convert targets to dictionary format for multi-output model
-    y_train_dict = {
-        "latency_ms": y_train[:, 0],
-        "pdr": y_train[:, 1]
-    }
+    y_train_dict = {"latency_ms": y_train[:, 0], "pdr": y_train[:, 1]}
 
     # Load existing model or train new one from scratch
     if LOAD and os.path.exists(MODEL_PATH):
         # Validate model type matches file
         if MODEL_TYPE not in MODEL_PATH:
-            raise ValueError(f"Model file '{MODEL_PATH}' does not match type '{MODEL_TYPE}'")
+            raise ValueError(
+                f"Model file '{MODEL_PATH}' does not match type '{MODEL_TYPE}'"
+            )
 
         # Load existing model and training history
         print(f"Loading existing {MODEL_TYPE} model for {RAT}...")
-        model_path = get_latest_model(MODEL_TYPE, RAT)
-        model = load_model(model_path, custom_objects={'rmse': rmse})
+        model_path = get_latest_model(MODEL_TYPE, RAT, extension="keras")
+        model = load_model(model_path, custom_objects={"rmse": rmse})
 
-        with open(os.path.join(config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history.json"), "r") as f:
+        with open(
+            os.path.join(
+                config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history.json"
+            ),
+            "r",
+        ) as f:
             history = json.load(f)
 
         print(f"{MODEL_TYPE.upper()} model loaded: {model_path}")
@@ -339,10 +429,16 @@ def main():
             print(f"No existing model found, building new {MODEL_TYPE} model...")
 
         model, history = train_single_model(
-            MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, RAT, epochs)
+            MODEL_TYPE, TIMESTEPS, FEATURES, X_train, y_train_dict, RAT, epochs
+        )
 
         # Persist training history as JSON for later analysis
-        with open(os.path.join(config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history.json"), "w") as f:
+        with open(
+            os.path.join(
+                config.OUTPUT_DIR, f"{MODEL_TYPE}_{RAT}_training_history.json"
+            ),
+            "w",
+        ) as f:
             json.dump(history.history, f)
 
     # Incremental learning: retrain model with new data in streaming fashion
@@ -350,8 +446,17 @@ def main():
         print("=" * 60)
         print(f"Starting automatic incremental retraining for {MODEL_TYPE}...")
         print("=" * 60)
-        automatic_train(model, X_new_data, y_new_data, 32, 500, 0.15,
-                        os.path.join(config.OUTPUT_DIR, f"prediction_log_{MODEL_TYPE}_{RAT}.csv"), RAT, MODEL_TYPE)
+        automatic_train(
+            model,
+            X_new_data,
+            y_new_data,
+            32,
+            500,
+            0.15,
+            os.path.join(config.OUTPUT_DIR, f"prediction_log_{MODEL_TYPE}_{RAT}.csv"),
+            RAT,
+            MODEL_TYPE,
+        )
     else:
         print("No new data provided. Skipping incremental retraining.")
 

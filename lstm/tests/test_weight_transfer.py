@@ -6,8 +6,10 @@ Serves as an automated regression guard for validation type 1 at the
 'init' stage: with identical (transplanted) weights and CPU execution,
 TF and PyTorch forward passes should match within a tight tolerance.
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
 
@@ -15,8 +17,15 @@ import numpy as np
 import pytest
 import torch
 
-from learning.weight_transfer import build_tf_model_with_seed, transplant, weight_rel_error
+from validation.common import force_cpu_tf
+from learning.weight_transfer import (
+    build_tf_model_with_seed,
+    transplant,
+    weight_rel_error,
+)
 from learning.model_torch import build_model_torch
+
+force_cpu_tf()
 
 
 @pytest.mark.parametrize("model_type", ["lstm", "gru", "rnn"])
@@ -67,9 +76,9 @@ def test_gru_rejects_reset_after_false():
 
     inputs = keras.layers.Input(shape=(10, 4))
     gru_out = keras.layers.GRU(64, reset_after=False, return_sequences=False)(inputs)
-    dense = keras.layers.Dense(32, activation='relu')(gru_out)
-    latency = keras.layers.Dense(1, activation='sigmoid', name='latency_ms')(dense)
-    pdr = keras.layers.Dense(1, activation='sigmoid', name='pdr')(dense)
+    dense = keras.layers.Dense(32, activation="relu")(gru_out)
+    latency = keras.layers.Dense(1, activation="sigmoid", name="latency_ms")(dense)
+    pdr = keras.layers.Dense(1, activation="sigmoid", name="pdr")(dense)
     model = keras.models.Model(inputs=inputs, outputs=[latency, pdr])
 
     with pytest.raises(ValueError, match="reset_after"):
