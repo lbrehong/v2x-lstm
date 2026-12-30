@@ -634,7 +634,8 @@ class TestRunFeedbackLoop:
 
         # Verify log has content
         log_df = pd.read_csv(log_path)
-        assert len(log_df) == 25, "Log should have one row per input row"
+        # Option B: row 0 seeds initial observation; 24 transmissions for 25-row CSV
+        assert len(log_df) == 24, "Log should have N-1 rows under causal Option B"
 
     def test_creates_dtmc_transitions_csv(self, super_merged_csv, tmp_path):
         """run_feedback_loop should create feedback_dtmc_transitions.csv."""
@@ -810,12 +811,12 @@ class TestRunFeedbackLoop:
                 retrain_interval=9999,
             )
 
-        # 5 rows were UNAVAILABLE: counted in processed/total_packets as failed outages
-        assert summary["processed"] == 25
+        # Option B: 24 TX steps (row 0 seeds observation); 5 UNAVAILABLE counted as outages
+        assert summary["processed"] == 24
         assert summary["unavailable_packets"] == 5
         assert summary["rat_NaN"] == 5
-        assert summary["successful"] <= 20
-        assert summary["achieved_pdr"] <= 20 / 25
+        assert summary["successful"] <= 19
+        assert summary["achieved_pdr"] <= round(19 / 24, 4)
         log_df = pd.read_csv(
             os.path.join(output_dir, "feedback_loop_log.csv"), keep_default_na=False
         )
@@ -891,8 +892,8 @@ class TestRunFeedbackLoop:
                 retrain_interval=9999,
             )
 
-        # 25 rows, alternating DSRC/PC5 -> 24 switches
-        assert summary["rat_switches"] == 24
+        # Option B: 24 transmissions alternating DSRC/PC5 -> 23 switches
+        assert summary["rat_switches"] == 23
 
     def test_model_type_passed_through(self, super_merged_csv, tmp_path):
         """Summary model_type should match the argument passed in."""
@@ -1001,7 +1002,7 @@ class TestRunFeedbackLoop:
 
         step_s = max(TX_INTERVAL_MS.values()) / 1000.0
         expected_first = 0.0
-        expected_last = step_s * 24  # 25 rows, 0-indexed: last sim_time = 1.2
+        expected_last = step_s * 23  # 24 transmissions (idx 1..24): 0.0 .. 1.15
         assert sim_times[0] == pytest.approx(expected_first, abs=1e-3)
         assert sim_times[-1] == pytest.approx(expected_last, abs=1e-3)
 
@@ -1474,8 +1475,8 @@ class TestRunMultiVehicleLoop:
         assert "vehicle_id" in log_df.columns
         assert "contention_n_vehicles" in log_df.columns
         assert "contention_utilization" in log_df.columns
-        # 25 rows x 3 vehicles = 75 log entries
-        assert len(log_df) == 75
+        # Option B: (25 - 1) TX steps x 3 vehicles = 72 log entries
+        assert len(log_df) == 72
 
     def test_total_packets_is_vehicles_times_rows(self, super_merged_csv, tmp_path):
         """Total packets should be num_vehicles * num_rows."""
@@ -1504,7 +1505,7 @@ class TestRunMultiVehicleLoop:
                 num_vehicles=5,
             )
 
-        assert summary["total_packets"] == 25 * 5
+        assert summary["total_packets"] == 24 * 5
 
     def test_contention_log_has_all_timesteps(self, super_merged_csv, tmp_path):
         """Contention log should have one row per time step."""
@@ -1534,7 +1535,7 @@ class TestRunMultiVehicleLoop:
             )
 
         ct_df = pd.read_csv(os.path.join(output_dir, "feedback_multi_contention.csv"))
-        assert len(ct_df) == 25
+        assert len(ct_df) == 24
         assert "n_dsrc" in ct_df.columns
         assert "n_pc5" in ct_df.columns
         assert "n_5g" in ct_df.columns
@@ -1626,12 +1627,12 @@ class TestRunMultiVehicleLoop:
                 num_vehicles=3,
             )
 
-        # 25 rows * 3 vehicles = 75 calls; every 3rd is UNAVAILABLE (counted as outage)
-        assert summary["total_packets"] == 75
-        assert summary["unavailable_packets"] == 25
-        assert summary["rat_NaN"] == 25
-        assert summary["successful_packets"] <= 50
-        assert summary["achieved_pdr"] <= 50 / 75
+        # Option B: 24 TX steps * 3 vehicles = 72 calls; every 3rd is UNAVAILABLE
+        assert summary["total_packets"] == 72
+        assert summary["unavailable_packets"] == 24
+        assert summary["rat_NaN"] == 24
+        assert summary["successful_packets"] <= 48
+        assert summary["achieved_pdr"] <= 48 / 72
 
     def test_phase25_incremental_offload_below_unity_utilization(
         self, super_merged_csv, tmp_path
@@ -1644,7 +1645,11 @@ class TestRunMultiVehicleLoop:
         reselect_calls = []
 
         def side_effect_select(
-            state, queue_ctx=None, contention_context=None, tx_interval_ms=None
+            state,
+            queue_ctx=None,
+            contention_context=None,
+            tx_interval_ms=None,
+            update_history=True,
         ):
             if contention_context is not None:
                 reselect_calls.append(dict(contention_context))
@@ -2047,25 +2052,34 @@ class TestFeedbackLoopCausalityAndPerturbation:
                 for p1_lat in phase1_by_ts[snap["ts"]]
             ), f"Phase 2.5 state {snap} did not match any Phase 1 vehicle state"
 
-        # 2. Phase 2.5 did NOT duplicate step t in the last two timesteps of seq
-        later_seqs = [s for s in phase25_sequences if not np.all(s[0, -2, :] == 0.0)]
+        # 2. Phase 2.5 did NOT duplicate step t-1 in the last two timesteps of seq
+        #    (skip step 1 where edge-padding intentionally repeats row 0 across all slots)
+        later_seqs = [
+            s for s in phase25_sequences if not np.allclose(s[0, 0, :], s[0, -1, :])
+        ]
         assert len(later_seqs) > 0
         for s in later_seqs:
             assert not np.allclose(
                 s[0, -1, :], s[0, -2, :]
-            ), "Phase 2.5 duplicated current timestep t into both seq[-2] and seq[-1]"
+            ), "Phase 2.5 duplicated timestep t-1 into both seq[-2] and seq[-1]"
 
-        # 3. Phase 3 row_log actual_latency matches Phase 1 perturbed state_v for every row
+        # 3. Option B: row_log has (n_rows - 1) * num_vehicles transmissions (idx 1..n_rows-1).
+        #    Step t's logged actual_latency (curr_vehicle_states[v] at t) must match
+        #    step t+1's Phase 1 observed state (obs_states[v] at t+1)!
         log_df = pd.read_csv(os.path.join(output_dir, "feedback_multi_no_dtmc_log.csv"))
-        assert len(log_df) == n_rows * num_vehicles
+        assert len(log_df) == (n_rows - 1) * num_vehicles
         for _, r in log_df.iterrows():
             step_idx = int(r["idx"])
             v_id = int(r["vehicle_id"])
             sel = r["selected_rat"]
-            p1_lat = phase1_states[step_idx * num_vehicles + v_id][sel]
-            assert r["actual_latency"] == pytest.approx(round(p1_lat, 4), abs=1e-4)
+            if step_idx < n_rows - 1:
+                # Phase 1 at next TX step (0-based call index = step_idx) observed curr_state(step_idx)
+                next_p1_lat = phase1_states[step_idx * num_vehicles + v_id][sel]
+                assert r["actual_latency"] == pytest.approx(
+                    round(next_p1_lat, 4), abs=1e-4
+                )
 
-        # 4. Retraining targets do NOT match seq[-1] (no target leakage)
+        # 4. Retraining targets y(t) do NOT match seq[-1] (which is t-1) -> no target leakage
         assert len(captured_retrains) > 0
         lat_col_by_rat = {"dsrc": 4, "pc5": 2, "5g": 2}
         for rat_str, x_batch, y_lat, y_pdr in captured_retrains:
@@ -2309,8 +2323,12 @@ class TestFeedbackLoopCatastrophic3:
         )
         v0_rats = log_df[log_df["vehicle_id"] == 0]["selected_rat"].tolist()
         v1_rats = log_df[log_df["vehicle_id"] == 1]["selected_rat"].tolist()
-        assert v0_rats == ["pc5"] * n_rows, f"Vehicle 0 lost sticky PC5: {v0_rats}"
-        assert v1_rats == ["dsrc"] * n_rows, f"Vehicle 1 lost sticky DSRC: {v1_rats}"
+        assert v0_rats == ["pc5"] * (
+            n_rows - 1
+        ), f"Vehicle 0 lost sticky PC5: {v0_rats}"
+        assert v1_rats == ["dsrc"] * (
+            n_rows - 1
+        ), f"Vehicle 1 lost sticky DSRC: {v1_rats}"
 
     def test_phase25_single_dtmc_transition_marginal_load_and_unavailable_vacates(
         self, super_merged_csv, tmp_path
@@ -2336,7 +2354,11 @@ class TestFeedbackLoopCatastrophic3:
         reselect_counter = {"n": 0}
 
         def side_effect_select(
-            state, queue_ctx=None, contention_context=None, tx_interval_ms=None
+            state,
+            queue_ctx=None,
+            contention_context=None,
+            tx_interval_ms=None,
+            update_history=True,
         ):
             if contention_context is not None:
                 seen_contexts.append(dict(contention_context))
@@ -2401,7 +2423,7 @@ class TestFeedbackLoopCatastrophic3:
         assert first_ctx[RATType.DSRC][0] == 1  # 0 current + 1 migrating vehicle
 
         # 2. UNAVAILABLE in Phase 2.5 vacated the contended RAT and counted as 1 outage
-        assert summary["total_packets"] == 25 * num_vehicles
+        assert summary["total_packets"] == 24 * num_vehicles
         assert summary["unavailable_packets"] == 1
         assert summary["rat_NaN"] == 1
         ct_df = pd.read_csv(os.path.join(out_dir, "feedback_multi_contention.csv"))
@@ -2411,12 +2433,12 @@ class TestFeedbackLoopCatastrophic3:
             == num_vehicles - 1
         )
 
-        # 3. Every vehicle's total DTMC transitions across all RATs <= number of steps (25)
+        # 3. Every vehicle's total DTMC transitions across all RATs <= number of TX steps (24)
         for v, qs in enumerate(created_qsims):
             total_transitions = sum(len(d.history) for d in qs.dtmc_sizers.values())
             assert (
-                total_transitions <= 25
-            ), f"Vehicle {v} had {total_transitions} DTMC transitions in 25 steps (double-transition bug!)"
+                total_transitions <= 24
+            ), f"Vehicle {v} had {total_transitions} DTMC transitions in 24 steps (double-transition bug!)"
 
     def test_sim_dt_default_matches_50ms_override(self, super_merged_csv, tmp_path):
         """Default sim_tx_interval_ms=None should align with 50ms CSV cadence (not 0.1s)."""
@@ -2601,3 +2623,53 @@ class TestFeedbackLoopCatastrophic3:
         assert len(set(round(p, 6) for p in seen_pdrs[:5])) > 1
         # Timestamps at sim_time=0.0 must be clamped >= 0.0
         assert (log_df["sim_time"] >= 0.0).all()
+
+    def test_opportunistic_baseline_has_one_step_reactive_lag(self, tmp_path):
+        """Under Option B, opportunistic (--no-pqos) observes t-1 and reacts 1 step after a drop at t."""
+        from selection.api import RATSelectionAPI
+        from scripts.feedback_loop import run_feedback_loop
+
+        # Rows 0, 1: DSRC healthy (low latency -> selected at idx=1 from obs row 0)
+        # Row 2: DSRC suddenly drops to 0.0 PDR while 5G is 0.99.
+        #   - At idx=2, opportunistic only saw row 1 (DSRC=0.99) -> STILL transmits on DSRC (suffers outage!)
+        #   - At idx=3, opportunistic sees row 2 (DSRC=0.0) -> switches to 5G!
+        csv_path = tmp_path / "reactive_lag.csv"
+        pd.DataFrame(
+            {
+                "tx_latitude": [43.560] * 4,
+                "tx_longitude": [1.467] * 4,
+                "latency_ms_5g": [30.0, 30.0, 30.0, 30.0],
+                "sinr": [20.0] * 4,
+                "rsrp": [-85.0] * 4,
+                "pdr_5g": [0.99, 0.99, 0.99, 0.99],
+                "latency_ms_pc5": [25.0, 25.0, 25.0, 25.0],
+                "pdr_pc5": [0.0, 0.0, 0.0, 0.0],
+                "rsrp_1": [-70.0] * 4,
+                "rsrp_2": [-72.0] * 4,
+                "latency_ms_dsrc": [5.0, 5.0, 5.0, 5.0],
+                "pdr_dsrc": [0.99, 0.99, 0.0, 0.0],
+            }
+        ).to_csv(csv_path, index=False)
+
+        with patch("selection.api.get_latest_model", return_value=None):
+            real_api = RATSelectionAPI(model_type="lstm")
+
+        out_dir = str(tmp_path / "out_lag")
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=real_api
+        ), patch("scripts.feedback_loop.MODEL_DIR", str(tmp_path / "models")):
+            run_feedback_loop(
+                input_csv=str(csv_path),
+                model_type="lstm",
+                seed=42,
+                enable_dtmc=False,
+                enable_pqos=False,
+                output_dir=out_dir,
+            )
+
+        log_df = pd.read_csv(os.path.join(out_dir, "feedback_loop_log.csv"))
+        # idx=1 (obs row 0): DSRC; idx=2 (obs row 1, before seeing row 2 drop): STILL DSRC (fails!);
+        # idx=3 (obs row 2, now sees drop): switches to 5G!
+        assert list(log_df["idx"]) == [1, 2, 3]
+        assert list(log_df["selected_rat"]) == ["dsrc", "dsrc", "5g"]
+        assert bool(log_df.loc[1, "delivered"]) is False

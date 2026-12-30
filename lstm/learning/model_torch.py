@@ -279,6 +279,8 @@ class EarlyStopping:
 
     def on_epoch_end(self, epoch, logs):
         current = logs.get(self.monitor)
+        if current is None and self.monitor == "val_loss":
+            current = logs.get("loss")
         if current is None:
             return
 
@@ -711,17 +713,30 @@ def automatic_train_torch(
     print(f"Retrained model saved to {save_path}")
 
 
+def _detach_to_cpu(obj):
+    """Recursively detach and move tensors inside nested dicts/lists to CPU."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: _detach_to_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_detach_to_cpu(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_detach_to_cpu(v) for v in obj)
+    return obj
+
+
 def save_torch_model(model, path):
-    """Save model architecture metadata + CPU-portable weights (not a full pickle of the module)."""
-    torch.save(
-        {
-            "model_type": model.model_type,
-            "timesteps": model.timesteps,
-            "features": model.features,
-            "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-        },
-        path,
-    )
+    """Save model architecture metadata, CPU-portable weights, and optional optimizer state."""
+    payload = {
+        "model_type": model.model_type,
+        "timesteps": model.timesteps,
+        "features": model.features,
+        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    }
+    if hasattr(model, "optimizer") and model.optimizer is not None:
+        payload["optimizer_state_dict"] = _detach_to_cpu(model.optimizer.state_dict())
+    torch.save(payload, path)
 
 
 def load_torch_model(path, map_location="cpu", device=None):
@@ -736,7 +751,7 @@ def load_torch_model(path, map_location="cpu", device=None):
             before attaching its optimizer.
     """
     load_loc = "cpu" if device is not None else map_location
-    checkpoint = torch.load(path, map_location=load_loc, weights_only=False)
+    checkpoint = torch.load(path, map_location=load_loc, weights_only=True)
     if device is not None:
         target_device = resolve_torch_device(device)
     elif isinstance(map_location, (str, torch.device)):
@@ -752,4 +767,6 @@ def load_torch_model(path, map_location="cpu", device=None):
     model.optimizer = torch.optim.Adam(
         model.parameters(), lr=0.001, betas=(0.9, 0.999), eps=1e-7
     )
+    if "optimizer_state_dict" in checkpoint:
+        model.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
     return model

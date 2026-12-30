@@ -510,6 +510,7 @@ def run_feedback_loop(
 
     accumulator = 0.0
     tx_step = 0
+    prev_state: Optional[NetworkState] = None
 
     for idx in range(len(df)):
         row = df.iloc[idx]
@@ -519,25 +520,24 @@ def run_feedback_loop(
         accumulator -= n_repeats
 
         for rep in range(n_repeats):
+            curr_state = row_to_network_state(row, timestamp_ms=int(sim_time * 1000))
+
+            # Option B strict causality: step 0 seeds the initial observation;
+            # every subsequent step observes prev_state (t-1) and transmits on curr_state (t).
+            if prev_state is None:
+                prev_state = curr_state
+                continue
+
             tx_step += 1
+            obs_state = prev_state
+            state = curr_state
 
-            # 1. Build NetworkState
-            state = row_to_network_state(row, timestamp_ms=int(sim_time * 1000))
-
-            # Snapshot strictly past history [..., t-1] BEFORE select_rat appends
-            # step t, so retraining pairs [t-TIMESTEPS..t-1] -> y(t) without leakage.
-            prev_histories = (
-                {k: list(v_list) for k, v_list in api._history.items()}
-                if enable_pqos
-                else None
-            )
-
-            # 2. RAT selection (also builds internal history/sequence)
+            # 1. RAT selection from strictly past observation obs_state (t-1) -> predicts step t
             if enable_pqos:
                 queue_ctx = qsim.get_queue_context()
-                decision = api.select_rat(state, queue_ctx)
+                decision = api.select_rat(obs_state, queue_ctx)
             else:
-                decision = api.select_rat_opportunistic(state)
+                decision = api.select_rat_opportunistic(obs_state)
             selected_rat = decision.selected_rat
 
             if selected_rat == RATType.UNAVAILABLE:
@@ -573,6 +573,7 @@ def run_feedback_loop(
                         "queue_depth": qsim.queue_depth,
                     }
                 )
+                prev_state = state
                 sim_time += sim_dt
                 continue
 
@@ -583,11 +584,11 @@ def run_feedback_loop(
                 rat_switches += 1
             previous_rat = selected_rat
 
-            # 3. DTMC packet sizing
+            # 2. DTMC packet sizing
             pkt_decision = qsim.decide_packet_size(decision, sim_time)
             packet_size = pkt_decision.packet_size_bytes
 
-            # 4. Enqueue and simulate transmission (use actual PDR; preserve 0.0 outages)
+            # 3. Enqueue and simulate transmission on step t (preserve 0.0 outages)
             raw_pdr = _actual_pdr(state, selected_rat)
             actual_pdr_val = raw_pdr if raw_pdr is not None else decision.predicted_pdr
             delivered, sim_latency, corrected_pdr, logged_queue_depth = (
@@ -606,7 +607,7 @@ def run_feedback_loop(
                 )
             )
 
-            # 5. Feed outcome to DTMC (updates moving window immediately)
+            # 4. Feed outcome to DTMC (updates moving window immediately)
             outcome = TransmissionOutcome(
                 timestamp_ms=int(sim_time * 1000),
                 rat_used=selected_rat,
@@ -621,30 +622,25 @@ def run_feedback_loop(
                 qsim.metrics.successful_packets += 1
                 successful_bytes += packet_size
 
-            # 6. Capture sequence + ground-truth target for retraining
+            # 5. Capture causal sequence [t-TIMESTEPS..t-1] + ground-truth target y(t)
             if enable_pqos:
-                history = prev_histories.get(rat_str, [])
+                history = api._history.get(rat_str, [])
                 if len(history) >= TIMESTEPS:
                     seq = np.array(history[-TIMESTEPS:])  # (TIMESTEPS, n_features)
 
-                    # Ground-truth targets from the CSV row
+                    # Ground-truth targets from step t
                     actual_lat = _actual_latency(state, selected_rat)
                     actual_pdr_val = _actual_pdr(state, selected_rat)
 
                     if actual_lat is not None and actual_pdr_val is not None:
-                        # Normalise latency target the same way training data was prepared
                         lat_norm = latency_scalers[rat_str].transform([[actual_lat]])[
                             0
                         ][0]
-
                         # Use ground-truth link-level PDR from the CSV as the
-                        # retraining target.  The simulator applies packet-size
-                        # correction and contention on top of the model's
-                        # prediction, so training on DTMC window_pdr would
-                        # double-count those effects and poison the model.
+                        # retraining target (avoid double-counting size/contention).
                         buffers[rat_str].append((seq, lat_norm, actual_pdr_val))
 
-                # 7. Check if retraining is due for this RAT
+                # 6. Check if retraining is due for this RAT
                 if len(buffers[rat_str]) >= retrain_interval and rat_str in api.models:
                     retrain_count[rat_str] += 1
                     buf = buffers[rat_str]
@@ -665,12 +661,12 @@ def run_feedback_loop(
                     )
                     buffers[rat_str] = []
 
-            # 8. Retrieve DTMC state for logging
+            # 7. Retrieve DTMC state for logging
             dtmc = qsim.dtmc_sizers.get(selected_rat)
             dtmc_state = dtmc.current_state if dtmc else 0
             dtmc_size = dtmc.current_size if dtmc else packet_size
 
-            # 9. Row-level log
+            # 8. Row-level log (pred(t) aligned with actual(t))
             logged_actual_lat = _actual_latency(state, selected_rat)
             logged_actual_pdr = _actual_pdr(state, selected_rat)
             row_log.append(
@@ -699,7 +695,8 @@ def run_feedback_loop(
                 }
             )
 
-            # Advance simulated time
+            # Advance observation and simulated time
+            prev_state = state
             sim_time += sim_dt
 
         # Progress
@@ -968,6 +965,7 @@ def run_multi_vehicle_loop(
 
     accumulator = 0.0
     tx_step = 0
+    prev_vehicle_states: Optional[List[NetworkState]] = None
 
     for idx in range(len(df)):
         row = df.iloc[idx]
@@ -977,10 +975,22 @@ def run_multi_vehicle_loop(
         accumulator -= n_repeats
 
         for rep in range(n_repeats):
-            tx_step += 1
             base_state = row_to_network_state(row, timestamp_ms=int(sim_time * 1000))
+            # Perturb network state once per vehicle for this step
+            curr_vehicle_states = [
+                _perturb_state(base_state, vehicle_rngs[v]) for v in range(num_vehicles)
+            ]
 
-            # Phase 1: All vehicles select RATs (provisional sizes read without mutating DTMC)
+            # Option B strict causality: step 0 seeds the initial observation;
+            # every subsequent step observes prev_vehicle_states (t-1) and transmits on curr_vehicle_states (t).
+            if prev_vehicle_states is None:
+                prev_vehicle_states = curr_vehicle_states
+                continue
+
+            tx_step += 1
+            obs_states = prev_vehicle_states
+
+            # Phase 1: All vehicles select RATs from obs_states (t-1) -> predicts step t
             decisions: List[Optional[RATDecision]] = [None] * num_vehicles
             pkt_decisions: List[Optional[PacketSizeDecision]] = [None] * num_vehicles
             provisional_sizes: List[Optional[int]] = [None] * num_vehicles
@@ -993,45 +1003,20 @@ def run_multi_vehicle_loop(
             ]
             vehicle_times_s = [t_ms / 1000.0 for t_ms in vehicle_times_ms]
 
-            # Perturb network state once per vehicle per TX step so Phases 1, 2.5,
-            # and 3 observe the exact same channel realization.
-            vehicle_states = [
-                _perturb_state(base_state, vehicle_rngs[v]) for v in range(num_vehicles)
-            ]
-
-            # Snapshot each vehicle's strictly past history [..., t-1] BEFORE
-            # Phase 1 appends step t:
-            # - Phase 2.5 seeds from pre-step history (avoids duplicating step t)
-            # - Phase 3 retraining pairs [t-TIMESTEPS..t-1] -> y(t) (no leakage)
-            prev_vehicle_histories = (
-                [
-                    {k: list(v_list) for k, v_list in vehicle_histories[v].items()}
-                    for v in range(num_vehicles)
-                ]
-                if enable_pqos
-                else None
-            )
-
             for v in range(num_vehicles):
-                state_v = vehicle_states[v]
+                obs_v = obs_states[v]
 
                 if enable_pqos:
-                    # Swap in this vehicle's pre-step history (copy lists so api
-                    # doesn't hold a reference into prev_vehicle_histories)
-                    api._history = {
-                        k: list(v_list)
-                        for k, v_list in prev_vehicle_histories[v].items()
-                    }
-
+                    # Swap in this vehicle's history; select_rat appends obs_v (t-1)
+                    # so vehicle_histories[v] now holds [t-TIMESTEPS..t-1] cleanly.
+                    api._history = vehicle_histories[v]
                     queue_ctx = vehicle_qsims[v].get_queue_context()
-                    decision = api.select_rat(state_v, queue_ctx)
-
-                    # Save updated history back (new dict, decoupled from api)
+                    decision = api.select_rat(obs_v, queue_ctx)
                     vehicle_histories[v] = api._history
                 else:
-                    # Isolate per-vehicle sticky state on the shared API instance
+                    # Isolate per-vehicle sticky state; reacts to obs_v (t-1)
                     api._previous_rat = vehicle_opp_prev_rat[v]
-                    decision = api.select_rat_opportunistic(state_v)
+                    decision = api.select_rat_opportunistic(obs_v)
                     vehicle_opp_prev_rat[v] = api._previous_rat
 
                 if decision.selected_rat == RATType.UNAVAILABLE:
@@ -1125,19 +1110,17 @@ def run_multi_vehicle_loop(
                             )
                             contention_ctx[rat_enum] = (n_r + 1, cand_util)
 
-                    state_v = vehicle_states[v]
-                    # Seed api._history from pre-step history [..., t-1] so
-                    # select_rat appends step t once (not twice), then discard.
-                    api._history = {
-                        k: list(v_list)
-                        for k, v_list in prev_vehicle_histories[v].items()
-                    }
+                    obs_v = obs_states[v]
+                    # Re-score using this vehicle's [t-TIMESTEPS..t-1] history
+                    # without duplicating step t-1 (update_history=False).
+                    api._history = vehicle_histories[v]
                     queue_ctx = vehicle_qsims[v].get_queue_context()
                     new_decision = api.select_rat(
-                        state_v,
+                        obs_v,
                         queue_ctx,
                         contention_context=contention_ctx,
                         tx_interval_ms=sim_tx_interval_ms,
+                        update_history=False,
                     )
                     old_pkt_size = provisional_sizes[v]
                     if new_decision.selected_rat == RATType.UNAVAILABLE:
@@ -1227,7 +1210,7 @@ def run_multi_vehicle_loop(
             )
 
             for v in range(num_vehicles):
-                state_v = vehicle_states[v]
+                state_v = curr_vehicle_states[v]
                 if decisions[v] is None:
                     outcome = TransmissionOutcome(
                         timestamp_ms=vehicle_times_ms[v],
@@ -1331,9 +1314,9 @@ def run_multi_vehicle_loop(
                     vehicle_success[v] += 1
                     vehicle_bytes[v] += packet_size
 
-                # Build retraining sequence from this vehicle's pre-step history [..., t-1]
+                # Build retraining sequence from this vehicle's [t-TIMESTEPS..t-1] history
                 if enable_pqos:
-                    history = prev_vehicle_histories[v].get(rat_str, [])
+                    history = vehicle_histories[v].get(rat_str, [])
                     if len(history) >= TIMESTEPS:
                         seq = np.array(history[-TIMESTEPS:])
                         actual_lat = _actual_latency(state_v, selected_rat)
@@ -1383,6 +1366,9 @@ def run_multi_vehicle_loop(
                         "queue_depth": logged_queue_depth,
                     }
                 )
+
+            # Advance observations for next step (before any early continue)
+            prev_vehicle_states = curr_vehicle_states
 
             # Phase 4: Check retraining threshold (global, per RAT)
             if not enable_pqos:

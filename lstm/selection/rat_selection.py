@@ -151,10 +151,11 @@ def get_predictions(model, rat, data):
     features_scaled = _extract_rat_features(data, rat, scalers)
     num_features = features_scaled.shape[1]
 
-    # Build strictly causal sequences: sequence i uses rows [i - TIMESTEPS : i]
-    padded = np.vstack(
-        (np.zeros((TIMESTEPS, num_features), dtype=np.float32), features_scaled)
-    )
+    # Build strictly causal sequences: sequence i uses rows [i - TIMESTEPS : i].
+    # Row 0 has no prior observation (all zeros); rows 1..TIMESTEPS-1 edge-pad
+    # with past row 0 so warm-up inputs remain in-distribution without lookahead.
+    edge_pad = np.repeat(features_scaled[:1], TIMESTEPS, axis=0)
+    padded = np.vstack((edge_pad, features_scaled))
     input_sequences = (
         np.lib.stride_tricks.sliding_window_view(
             padded[:-1], window_shape=TIMESTEPS, axis=0
@@ -162,6 +163,7 @@ def get_predictions(model, rat, data):
         .transpose(0, 2, 1)
         .copy()
     )
+    input_sequences[0] = 0.0
 
     print("Input Sequences Shape:", input_sequences.shape)
 

@@ -287,12 +287,37 @@ class TestSequenceBuilding:
         )
 
     def test_build_sequence_initial(self, api_instance, sample_state):
-        """First call should build sequence with padding."""
+        """First call should build sequence with causal edge-padding (no OOD zeros)."""
         sequence = api_instance._build_sequence(sample_state, "pc5")
 
         assert sequence.shape == (1, TIMESTEPS, 4)  # PC5 has 4 features
-        # First TIMESTEPS-1 should be zeros (padding)
-        assert np.all(sequence[0, : TIMESTEPS - 1, :] == 0)
+        # Leading TIMESTEPS-1 slots are edge-padded with the earliest observed feature vector
+        for t in range(TIMESTEPS - 1):
+            np.testing.assert_allclose(sequence[0, t, :], sequence[0, -1, :])
+
+    def test_select_rat_update_history_false_does_not_mutate_history(
+        self, api_instance, sample_state
+    ):
+        """update_history=False must reuse existing history without duplicating the latest step."""
+        from learning.model_torch import build_model_torch
+
+        api_instance.models["pc5"] = build_model_torch("lstm", TIMESTEPS, 4)
+        api_instance.select_rat(sample_state, update_history=True)
+        hist_len_after_1 = len(api_instance._history["pc5"])
+        assert hist_len_after_1 == 1
+
+        state2 = NetworkState(
+            timestamp_ms=1699999999050,
+            latitude=43.561,
+            longitude=1.468,
+            pc5_latency_ms=25.0,
+            pc5_pdr=0.95,
+        )
+        api_instance.select_rat(state2, update_history=False)
+        assert len(api_instance._history["pc5"]) == hist_len_after_1
+        # Stored feature still matches sample_state, not state2
+        expected_f1 = api_instance._state_to_features(sample_state, "pc5")
+        np.testing.assert_allclose(api_instance._history["pc5"][-1], expected_f1)
 
     def test_build_sequence_accumulates_history(self, api_instance, sample_state):
         """Multiple calls should accumulate history."""
@@ -788,6 +813,92 @@ class TestOutcomeReporting:
             np.testing.assert_allclose(
                 weights_before[k].cpu().numpy(), v.detach().cpu().numpy()
             )
+
+    def test_retrain_models_does_not_stitch_across_rat_switches(self, api_instance):
+        """Standalone report_outcome() must split contiguous runs rather than stitching across RAT switches."""
+        from learning.model_torch import build_model_torch
+
+        model = build_model_torch("lstm", timesteps=TIMESTEPS, features=4)
+        api_instance.models["pc5"] = model
+        api_instance.min_retrain_samples = TIMESTEPS + 2
+        api_instance.retrain_interval = 2 * (TIMESTEPS + 2)
+
+        with patch("selection.api.fit_torch") as mock_fit:
+            # Interleave PC5 and 5G on every step -> max contiguous PC5 run length is 1 (< TIMESTEPS)
+            for i in range(2 * (TIMESTEPS + 2)):
+                rat = RATType.PC5 if i % 2 == 0 else RATType.FiveG
+                state = NetworkState(
+                    timestamp_ms=1000 + i * 20,
+                    latitude=43.560,
+                    longitude=1.467,
+                    pc5_latency_ms=12.0,
+                    pc5_pdr=0.95,
+                    fiveg_latency_ms=25.0,
+                    fiveg_pdr=0.99,
+                )
+                api_instance.report_outcome(
+                    TransmissionOutcome(
+                        timestamp_ms=1000 + i * 20,
+                        rat_used=rat,
+                        packet_size_bytes=1024,
+                        actual_latency_ms=12.0,
+                        delivered=True,
+                        network_state=state,
+                    )
+                )
+            mock_fit.assert_not_called()
+
+    def test_retrain_models_uses_captured_sequences_and_link_level_latency(
+        self, api_instance
+    ):
+        """Live select_rat -> report_outcome uses captured causal windows and link-level network_state latency."""
+        from learning.model_torch import build_model_torch
+
+        model = build_model_torch("lstm", timesteps=TIMESTEPS, features=4)
+        api_instance.models["pc5"] = model
+        api_instance.min_retrain_samples = TIMESTEPS + 2
+        api_instance.retrain_interval = TIMESTEPS + 4
+
+        captured = {}
+
+        def spy_fit(m, x_win, y_dict, **kw):
+            captured["x"] = x_win.copy()
+            captured["y_lat"] = y_dict["latency_ms"].copy()
+            return {"loss": [0.01]}
+
+        with patch("selection.api.fit_torch", side_effect=spy_fit):
+            for i in range(TIMESTEPS + 4):
+                obs = NetworkState(
+                    timestamp_ms=1000 + i * 20,
+                    latitude=43.560,
+                    longitude=1.467,
+                    pc5_latency_ms=10.0,
+                    pc5_pdr=0.99,
+                )
+                api_instance.select_rat(obs)
+                # Target network_state has link-level pc5_latency_ms=20.0 while simulated E2E is 90.0
+                next_state = NetworkState(
+                    timestamp_ms=1000 + (i + 1) * 20,
+                    latitude=43.560,
+                    longitude=1.467,
+                    pc5_latency_ms=20.0,
+                    pc5_pdr=0.99,
+                )
+                api_instance.report_outcome(
+                    TransmissionOutcome(
+                        timestamp_ms=1000 + (i + 1) * 20,
+                        rat_used=RATType.PC5,
+                        packet_size_bytes=1024,
+                        actual_latency_ms=90.0,
+                        delivered=True,
+                        network_state=next_state,
+                    )
+                )
+
+        assert "y_lat" in captured
+        # Normalized target must correspond to link-level 20.0 ms (0.2 for PC5 [0, 100]), not 90.0 ms (0.9)
+        expected_norm = api_instance.latency_scalers["pc5"].transform([[20.0]])[0, 0]
+        np.testing.assert_allclose(captured["y_lat"], expected_norm, atol=1e-5)
 
 
 class TestJointController:

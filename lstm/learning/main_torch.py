@@ -292,7 +292,9 @@ def train_single_model_torch(
     model = build_model_torch(model_type, timesteps, features, device=target_device)
     metrics_logger = TorchMetricsLogger(model_type, rat, output_dir=output_dir)
     early_stopping = EarlyStopping(
-        monitor="loss", patience=EARLY_STOPPING_PATIENCE, restore_best_weights=True
+        monitor="val_loss",
+        patience=EARLY_STOPPING_PATIENCE,
+        restore_best_weights=True,
     )
     history = fit_torch(
         model,

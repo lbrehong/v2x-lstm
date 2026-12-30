@@ -616,14 +616,15 @@ class TestGetPredictions:
         scalers = create_all_scalers("pc5")
         spike_lat_norm = scalers["latency_ms"].transform([[99.0]])[0, 0]
 
-        # Row 0 has no prior history -> all zeros
+        # Row 0 has no prior history -> all zeros (strictly causal)
         assert np.all(x[0] == 0.0)
 
-        # Row 1 has only row 0 in the last timestep
+        # Row 1 has only past row 0 -> edge-padded with row 0 (strictly causal, in-distribution)
         row0_lat_norm = scalers["latency_ms"].transform(
             [[df.loc[0, "latency_ms_pc5"]]]
         )[0, 0]
-        assert np.all(x[1, :-1, :] == 0.0)
+        for t in range(TIMESTEPS):
+            np.testing.assert_allclose(x[1, t, :], x[1, -1, :])
         assert x[1, -1, 2] == pytest.approx(row0_lat_norm, abs=1e-5)
 
         # Sequence at TIMESTEPS must NOT contain the spike from row TIMESTEPS

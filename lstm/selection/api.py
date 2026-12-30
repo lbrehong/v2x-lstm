@@ -33,6 +33,7 @@ from config import (
     OPPORTUNISTIC_PDR_THRESHOLD,
     LATENCY_TIE_MARGIN_MS,
     PACKET_SIZE_BOUNDS,
+    get_tx_interval_ms,
     create_gps_scaler,
     create_latency_scaler,
     create_sinr_5g_scaler,
@@ -134,17 +135,23 @@ class RATSelectionAPI:
 
         # Outcome buffer for incremental learning
         self.outcome_buffer: List[TransmissionOutcome] = []
+        self._outcome_sequences: List[Optional[np.ndarray]] = []
         self.retrain_interval = 500
         self.min_retrain_samples = 50
 
         # Opportunistic: previous RAT for sticky policy
         self._previous_rat: RATType = RATType.FiveG
 
-        # Sequence history for predictions
+        # Sequence history and latest full causal sequence per RAT
         self._history: Dict[str, List[np.ndarray]] = {
             "dsrc": [],
             "pc5": [],
             "5g": [],
+        }
+        self._last_sequences: Dict[str, Optional[np.ndarray]] = {
+            "dsrc": None,
+            "pc5": None,
+            "5g": None,
         }
 
         # Load models
@@ -219,33 +226,41 @@ class RATSelectionAPI:
         else:
             raise ValueError(f"Unknown RAT: {rat}")
 
-    def _build_sequence(self, state: NetworkState, rat: str) -> np.ndarray:
+    def _build_sequence(
+        self, state: NetworkState, rat: str, update_history: bool = True
+    ) -> np.ndarray:
         """
         Build input sequence for model prediction.
 
         Maintains a sliding window of features for each RAT to enable
-        sequence-based predictions.
+        sequence-based predictions. Uses edge-padding (repeating the earliest
+        observed vector) during warm-up (< TIMESTEPS) so inputs stay in-distribution.
 
         Args:
             state: Current network state
             rat: RAT type
+            update_history: If True (default), append *state* to internal history.
+                Pass False to re-evaluate the current history without duplicating
+                the latest timestep (e.g. Phase 2.5 contention re-selection).
 
         Returns:
             Input sequence array of shape (1, TIMESTEPS, num_features)
         """
-        features = self._state_to_features(state, rat)
-        self._history[rat].append(features)
+        if update_history:
+            features = self._state_to_features(state, rat)
+            self._history[rat].append(features)
+            if len(self._history[rat]) > TIMESTEPS:
+                self._history[rat] = self._history[rat][-TIMESTEPS:]
+            history = self._history[rat]
+        else:
+            history = self._history[rat]
+            if not history:
+                history = [self._state_to_features(state, rat)]
 
-        # Keep only last TIMESTEPS entries
-        if len(self._history[rat]) > TIMESTEPS:
-            self._history[rat] = self._history[rat][-TIMESTEPS:]
-
-        # Build sequence with padding if needed
-        history = self._history[rat]
+        # Edge-pad warm-up steps with earliest observed feature vector
         if len(history) < TIMESTEPS:
             padding_count = TIMESTEPS - len(history)
-            padding = [np.zeros_like(features) for _ in range(padding_count)]
-            sequence = np.array(padding + history)
+            sequence = np.array([history[0]] * padding_count + history)
         else:
             sequence = np.array(history)
 
@@ -254,12 +269,15 @@ class RATSelectionAPI:
     def get_predictions(
         self,
         state: NetworkState,
+        update_history: bool = True,
     ) -> Dict[RATType, Tuple[float, float]]:
         """
         Get (latency, pdr) predictions for all RATs.
 
         Args:
             state: Current network state
+            update_history: If True (default), append *state* to per-RAT history
+                before predicting.
 
         Returns:
             Dictionary mapping RATType to (predicted_latency, predicted_pdr)
@@ -271,7 +289,11 @@ class RATSelectionAPI:
                 continue
 
             model = self.models[rat_str]
-            sequence = self._build_sequence(state, rat_str)
+            sequence = self._build_sequence(
+                state, rat_str, update_history=update_history
+            )
+            if len(self._history[rat_str]) >= TIMESTEPS:
+                self._last_sequences[rat_str] = sequence[0].copy()
 
             pred = model.predict(sequence, verbose=0)
             pred_latency = max(0.0, min(1.0, float(pred[0].flatten()[0])))
@@ -351,6 +373,16 @@ class RATSelectionAPI:
             return state.fiveg_pdr
         return None
 
+    def _get_actual_latency(self, state: NetworkState, rat: RATType) -> Optional[float]:
+        """Get actual link-level latency from network state for a specific RAT."""
+        if rat == RATType.DSRC:
+            return state.dsrc_latency_ms
+        elif rat == RATType.PC5:
+            return state.pc5_latency_ms
+        elif rat == RATType.FiveG:
+            return state.fiveg_latency_ms
+        return None
+
     def _recommend_packet_size(
         self, selected_rat: RATType, predicted_pdr: float
     ) -> Optional[int]:
@@ -392,6 +424,7 @@ class RATSelectionAPI:
         queue_context: Optional[QueueContext] = None,
         contention_context: Optional[Dict[RATType, Tuple[int, float]]] = None,
         tx_interval_ms: Optional[int] = None,
+        update_history: bool = True,
     ) -> RATDecision:
         """
         Select optimal RAT based on state and optional queue context.
@@ -409,12 +442,14 @@ class RATSelectionAPI:
             contention_context: Optional dict mapping RATType to
                 (n_vehicles, utilization) for contention-adjusted filtering
             tx_interval_ms: Optional TX interval override in ms
+            update_history: If True (default), append *state* to per-RAT history.
+                Pass False to re-score without duplicating the latest timestep.
 
         Returns:
             RATDecision with selected RAT and predictions
         """
         # Get predictions for all RATs
-        all_predictions = self.get_predictions(state)
+        all_predictions = self.get_predictions(state, update_history=update_history)
 
         # Build options list: (rat_enum, effective_latency, effective_pdr, actual_pdr)
         # effective_* = contention-corrected if context provided, else raw predictions
@@ -642,62 +677,130 @@ class RATSelectionAPI:
         """
         Report transmission outcome for model retraining.
 
-        Outcomes are buffered and models are retrained every N samples.
+        Outcomes are buffered (alongside the active causal sequence when
+        ``select_rat`` was called) and models are retrained every N samples.
 
         Args:
             outcome: The transmission outcome to report
         """
+        rat_str = outcome.rat_used.value
+        captured_seq = self._last_sequences.get(rat_str)
+        if rat_str in self._last_sequences:
+            self._last_sequences[rat_str] = None
         self.outcome_buffer.append(outcome)
+        self._outcome_sequences.append(captured_seq)
 
         if len(self.outcome_buffer) >= self.retrain_interval:
             self._retrain_models()
             self.outcome_buffer = []
+            self._outcome_sequences = []
 
     def _retrain_models(self) -> None:
         """Trigger causal PyTorch online retraining with buffered outcomes.
 
-        Builds strictly causal sliding windows ``[t - TIMESTEPS : t] -> y(t)``
-        per RAT, runs 1 epoch of ``fit_torch(..., clip_grad_norm=1.0)``, and
-        rolls back weights if post-update loss spikes by more than 2x.
+        Uses captured pre-step causal sequences when outcomes follow live
+        ``select_rat`` calls; otherwise builds sliding windows only within
+        contiguous same-RAT runs (never stitching across RAT switches or large
+        timestamp gaps). Prefers link-level observed latency from
+        ``network_state`` over simulated E2E latency, runs 1 epoch of
+        ``fit_torch(..., clip_grad_norm=1.0)``, and rolls back weights if
+        post-update loss spikes by more than 2x.
         """
-        outcomes_by_rat: Dict[str, List[TransmissionOutcome]] = {
+        indexed_by_rat: Dict[
+            str, List[Tuple[int, TransmissionOutcome, Optional[np.ndarray]]]
+        ] = {
             "dsrc": [],
             "pc5": [],
             "5g": [],
         }
-        for outcome in self.outcome_buffer:
+        seqs = (
+            self._outcome_sequences
+            if len(self._outcome_sequences) == len(self.outcome_buffer)
+            else [None] * len(self.outcome_buffer)
+        )
+        for idx, (outcome, seq) in enumerate(zip(self.outcome_buffer, seqs)):
             rat_str = outcome.rat_used.value
-            if rat_str in outcomes_by_rat:
-                outcomes_by_rat[rat_str].append(outcome)
+            if rat_str in indexed_by_rat:
+                indexed_by_rat[rat_str].append((idx, outcome, seq))
 
         min_samples = max(self.min_retrain_samples, TIMESTEPS + 2)
-        for rat, outcomes in outcomes_by_rat.items():
-            if len(outcomes) < min_samples or rat not in self.models:
+        for rat, entries in indexed_by_rat.items():
+            if len(entries) < min_samples or rat not in self.models:
                 continue
 
             model = self.models[rat]
             lat_scaler = self.latency_scalers.get(rat, self.latency_scaler)
             rat_enum = RATType.from_string(rat)
 
-            features_seq = np.array(
-                [self._state_to_features(o.network_state, rat) for o in outcomes],
-                dtype=np.float32,
-            )
+            paired_x: List[np.ndarray] = []
+            paired_targets: List[TransmissionOutcome] = []
+            for _, outcome, seq in entries:
+                if seq is not None:
+                    paired_x.append(seq)
+                    paired_targets.append(outcome)
 
-            # Strictly causal windows: features[i : i + TIMESTEPS] -> target at i + TIMESTEPS
-            n_windows = len(outcomes) - TIMESTEPS
-            x_windows = np.array(
-                [features_seq[i : i + TIMESTEPS] for i in range(n_windows)],
-                dtype=np.float32,
-            )
+            if paired_x:
+                x_windows = np.asarray(paired_x, dtype=np.float32)
+                target_outcomes = paired_targets
+            else:
+                # Standalone report_outcome() path: split into contiguous same-RAT runs
+                max_gap_ms = 10 * get_tx_interval_ms(rat)
+                runs: List[List[TransmissionOutcome]] = []
+                cur_run: List[TransmissionOutcome] = []
+                prev_idx: Optional[int] = None
+                prev_ts: Optional[int] = None
+                for buf_idx, outcome, _ in entries:
+                    ts = outcome.timestamp_ms
+                    is_contiguous = (
+                        prev_idx is not None
+                        and buf_idx == prev_idx + 1
+                        and prev_ts is not None
+                        and 0 <= (ts - prev_ts) <= max_gap_ms
+                    )
+                    if not is_contiguous:
+                        if cur_run:
+                            runs.append(cur_run)
+                        cur_run = [outcome]
+                    else:
+                        cur_run.append(outcome)
+                    prev_idx = buf_idx
+                    prev_ts = ts
+                if cur_run:
+                    runs.append(cur_run)
+
+                win_list: List[np.ndarray] = []
+                target_outcomes = []
+                for run in runs:
+                    if len(run) <= TIMESTEPS:
+                        continue
+                    feats = np.array(
+                        [self._state_to_features(o.network_state, rat) for o in run],
+                        dtype=np.float32,
+                    )
+                    for i in range(len(run) - TIMESTEPS):
+                        win_list.append(feats[i : i + TIMESTEPS])
+                        target_outcomes.append(run[i + TIMESTEPS])
+
+                if not win_list:
+                    continue
+                x_windows = np.asarray(win_list, dtype=np.float32)
+
+            n_windows = len(target_outcomes)
             y_lat = np.empty(n_windows, dtype=np.float32)
             y_pdr = np.empty(n_windows, dtype=np.float32)
-            for i in range(n_windows):
-                target_outcome = outcomes[i + TIMESTEPS]
-                lat_val = _value_or_default(
-                    target_outcome.actual_latency_ms,
-                    LATENCY_BOUNDS[rat][1],
+            for i, target_outcome in enumerate(target_outcomes):
+                obs_lat = self._get_actual_latency(
+                    target_outcome.network_state, rat_enum
                 )
+                if obs_lat is not None and not (
+                    isinstance(obs_lat, (float, np.floating)) and np.isnan(obs_lat)
+                ):
+                    lat_val = float(obs_lat)
+                else:
+                    lat_val = _value_or_default(
+                        target_outcome.actual_latency_ms,
+                        LATENCY_BOUNDS[rat][1],
+                    )
                 y_lat[i] = _scale_1d(lat_scaler, lat_val)
                 obs_pdr = self._get_actual_pdr(target_outcome.network_state, rat_enum)
                 if obs_pdr is not None and not (
@@ -716,7 +819,7 @@ class RATSelectionAPI:
 
             print(
                 f"Retraining {self.model_type}_{rat} with {n_windows} causal windows "
-                f"(from {len(outcomes)} outcomes)"
+                f"(from {len(entries)} outcomes)"
             )
             fit_torch(
                 model,
@@ -764,9 +867,10 @@ class RATSelectionAPI:
             self.opportunistic_pdr_threshold = opportunistic_pdr
 
     def reset_history(self) -> None:
-        """Reset sequence history for all RATs."""
+        """Reset sequence history and cached causal windows for all RATs."""
         for rat in self._history:
             self._history[rat] = []
+            self._last_sequences[rat] = None
 
 
 class JointController:

@@ -229,6 +229,92 @@ class TestEarlyStoppingTorch:
 
         assert stopped_at == 2
 
+    def test_monitors_val_loss_and_falls_back_to_loss_when_missing(self):
+        from learning.model_torch import build_model_torch, EarlyStopping
+
+        model = build_model_torch("lstm", timesteps=5, features=3)
+        es = EarlyStopping(monitor="val_loss", patience=2, restore_best_weights=True)
+        es.set_model(model)
+        es.on_train_begin()
+
+        # When val_loss is present, stops when val_loss stops improving even if train loss drops
+        es.on_epoch_end(0, {"loss": 1.0, "val_loss": 0.5})
+        es.on_epoch_end(1, {"loss": 0.5, "val_loss": 0.6})
+        assert not es.stop_training
+        es.on_epoch_end(2, {"loss": 0.1, "val_loss": 0.7})
+        assert es.stop_training
+
+        # When val_loss is absent (e.g. validation_split=0), falls back to training loss
+        es.on_train_begin()
+        es.on_epoch_end(0, {"loss": 1.0})
+        es.on_epoch_end(1, {"loss": 1.1})
+        es.on_epoch_end(2, {"loss": 1.2})
+        assert es.stop_training
+
+    def test_train_single_model_torch_monitors_val_loss(self, tmp_path, monkeypatch):
+        import learning.main_torch as mt
+        from unittest.mock import patch
+
+        monkeypatch.setattr(mt, "MODEL_DIR", str(tmp_path))
+        captured_callbacks = []
+
+        def fake_fit(
+            model, X, y, epochs, batch_size, validation_split, callbacks, verbose
+        ):
+            captured_callbacks.extend(callbacks)
+            return {"loss": [0.1], "val_loss": [0.1]}
+
+        X = np.random.rand(20, 10, 4).astype(np.float32)
+        y = {
+            "latency_ms": np.random.rand(20).astype(np.float32),
+            "pdr": np.random.rand(20).astype(np.float32),
+        }
+        with patch.object(mt, "fit_torch", side_effect=fake_fit):
+            mt.train_single_model_torch(
+                "lstm",
+                10,
+                4,
+                X,
+                y,
+                "pc5",
+                epochs=1,
+                device="cpu",
+                output_dir=str(tmp_path),
+            )
+        from learning.model_torch import EarlyStopping
+
+        es_cbs = [cb for cb in captured_callbacks if isinstance(cb, EarlyStopping)]
+        assert len(es_cbs) == 1
+        assert es_cbs[0].monitor == "val_loss"
+
+    def test_save_load_preserves_optimizer_state_with_weights_only(self, tmp_path):
+        from learning.model_torch import (
+            build_model_torch,
+            fit_torch,
+            save_torch_model,
+            load_torch_model,
+        )
+
+        model = build_model_torch("lstm", timesteps=5, features=3)
+        X = np.random.rand(16, 5, 3).astype(np.float32)
+        y = {
+            "latency_ms": np.random.rand(16).astype(np.float32),
+            "pdr": np.random.rand(16).astype(np.float32),
+        }
+        fit_torch(model, X, y, epochs=1, batch_size=8, verbose=0)
+        assert len(model.optimizer.state_dict()["state"]) > 0
+
+        ckpt_path = tmp_path / "opt_roundtrip.pt"
+        save_torch_model(model, str(ckpt_path))
+
+        raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
+        assert "optimizer_state_dict" in raw
+
+        loaded = load_torch_model(str(ckpt_path), device="cpu")
+        assert len(loaded.optimizer.state_dict()["state"]) == len(
+            model.optimizer.state_dict()["state"]
+        )
+
 
 class TestFitTorch:
     """Sanity checks for the fit_torch training loop."""
