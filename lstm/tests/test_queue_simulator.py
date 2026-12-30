@@ -758,3 +758,59 @@ class TestIntegratedQueueSimulatorIssue5:
         # Single RAT: per_rat_pdr must equal aggregate metrics.pdr (strictly < 1.0 due to drops)
         assert metrics.per_rat_pdr[RATType.PC5] < 1.0
         assert metrics.per_rat_pdr[RATType.PC5] == pytest.approx(metrics.pdr)
+
+    def test_split_window_pdr_trend_uses_all_samples(self):
+        """recent_pdr_trend should reflect full half-window shift, not just endpoints."""
+        sim = QueueSimulator()
+        # Improving: first 10 failed, last 10 succeeded -> +1.0
+        sim.recent_pdrs = [0.0] * 10 + [1.0] * 10
+        assert sim.get_queue_context().recent_pdr_trend == pytest.approx(1.0)
+
+        # Degrading: first 10 succeeded, last 10 failed -> -1.0
+        sim.recent_pdrs = [1.0] * 10 + [0.0] * 10
+        assert sim.get_queue_context().recent_pdr_trend == pytest.approx(-1.0)
+
+        # Single isolated drop at end of 20-packet window -> -0.1 (not -0.5 spike)
+        sim.recent_pdrs = [1.0] * 19 + [0.0]
+        assert sim.get_queue_context().recent_pdr_trend == pytest.approx(-0.1)
+
+        # Flat zero -> 0.0
+        sim.recent_pdrs = [0.0] * 20
+        assert sim.get_queue_context().recent_pdr_trend == pytest.approx(0.0)
+
+    def test_max_packets_exact_bound(self):
+        """IntegratedQueueSimulator.run(max_packets=N) must process exactly N packets when data >= N."""
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 30,
+                "longitude": [1.47] * 30,
+                "selected_rat": ["5g"] * 30,
+                "pred_pdr": [0.99] * 30,
+                "pdr_5g": [0.99] * 30,
+            }
+        )
+        sim = IntegratedQueueSimulator(network_data=data, arrival_rate_hz=10.0, seed=42)
+        metrics = sim.run(max_packets=5)
+        assert metrics.total_packets == 5
+
+    def test_seeded_simulator_does_not_mutate_global_random(self):
+        """IntegratedQueueSimulator(seed=...) must use an isolated RNG."""
+        import random
+
+        data = pd.DataFrame(
+            {
+                "latitude": [43.56] * 10,
+                "longitude": [1.47] * 10,
+                "selected_rat": ["5g"] * 10,
+                "pred_pdr": [0.9] * 10,
+                "pdr_5g": [0.9] * 10,
+            }
+        )
+        random.seed(999)
+        expected_next = random.random()
+
+        random.seed(999)
+        sim = IntegratedQueueSimulator(network_data=data, seed=42)
+        sim.run(max_packets=5)
+        actual_next = random.random()
+        assert actual_next == expected_next

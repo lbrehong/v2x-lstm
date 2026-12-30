@@ -687,3 +687,51 @@ class TestFiveGContention:
         )
         assert lat_over1 == pytest.approx(lat_over2)
         assert lat_over1 > 100.0  # base 10 + queue cap 100 + multiplex
+
+
+class TestConsolidatedPHYHelpers:
+    """Tests for compute_contention_qos, compute_link_latency_ms, and compute_pc5_sps_latency_ms."""
+
+    def test_compute_contention_qos_matches_individual_functions(self):
+        from queuesim.phy_layer import compute_contention_qos
+
+        for rat in (RATType.FiveG, RATType.PC5, RATType.DSRC):
+            for n_veh, util in ((1, 0.1), (10, 0.4), (30, 1.5)):
+                pdr_q, lat_q = compute_contention_qos(0.98, 12.0, util, rat, n_veh)
+                pdr_i = compute_contention_pdr(0.98, util, rat, n_veh)
+                lat_i = compute_contention_latency(12.0, util, n_veh, rat)
+                assert pdr_q == pytest.approx(pdr_i)
+                assert lat_q == pytest.approx(lat_i)
+
+    def test_compute_link_latency_ms_uses_local_rng(self):
+        import random
+        from queuesim.phy_layer import compute_link_latency_ms
+
+        lat1, tx1 = compute_link_latency_ms(
+            RATType.DSRC, 1024, 1024, rng=random.Random(7)
+        )
+        lat2, tx2 = compute_link_latency_ms(
+            RATType.DSRC, 1024, 1024, rng=random.Random(7)
+        )
+        assert lat1 == pytest.approx(lat2)
+        assert tx1 == pytest.approx(tx2)
+        assert lat1 > 0.0
+
+    def test_compute_pc5_sps_latency_ms_increases_on_reselect_and_collision(self):
+        from queuesim.phy_layer import ChannelAllocation, compute_pc5_sps_latency_ms
+
+        clean = ChannelAllocation(
+            0, transmitted=True, collision=False, deferred=False, reselected=False
+        )
+        reselected = ChannelAllocation(
+            0, transmitted=True, collision=False, deferred=False, reselected=True
+        )
+        collided = ChannelAllocation(
+            0, transmitted=False, collision=True, deferred=False, reselected=False
+        )
+
+        lat_clean = compute_pc5_sps_latency_ms(8.0, 1024, 0.5, 10, clean)
+        lat_resel = compute_pc5_sps_latency_ms(8.0, 1024, 0.5, 10, reselected)
+        lat_coll = compute_pc5_sps_latency_ms(8.0, 1024, 0.5, 10, collided)
+        assert lat_resel > lat_clean
+        assert lat_coll > lat_clean

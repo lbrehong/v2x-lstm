@@ -9,7 +9,8 @@ All calculations are based on 3GPP/IEEE PHY-layer parameters defined in config.R
 
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Dict, List, Optional
+import random
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -208,6 +209,32 @@ def get_base_latency_ms(rat: RATType) -> float:
     return config.get("base_latency_ms", 10.0)
 
 
+def compute_link_latency_ms(
+    rat: RATType,
+    packet_size: int,
+    base_packet_size: int,
+    rng=None,
+) -> Tuple[float, float]:
+    """Compute single-packet link latency and airtime with RAT-specific jitter.
+
+    Args:
+        rat: Selected RAT type
+        packet_size: Packet size in bytes
+        base_packet_size: Reference packet size for size scaling
+        rng: Optional random generator exposing ``random()`` (defaults to ``random`` module)
+
+    Returns:
+        Tuple of ``(link_latency_ms, tx_time_ms)``
+    """
+    rand_fn = rng.random if rng is not None else random.random
+    tx_time_ms = calculate_tx_time_ms(packet_size, rat)
+    base_latency = get_base_latency_ms(rat)
+    jitter = (0.5 + rand_fn()) if rat == RATType.DSRC else (0.8 + 0.4 * rand_fn())
+    size_factor = packet_size / base_packet_size
+    link_latency = (base_latency + tx_time_ms) * jitter * (0.95 + 0.1 * size_factor)
+    return link_latency, tx_time_ms
+
+
 # =========================================================================
 # Multi-vehicle contention models (802.11p CSMA/CA, C-V2X SB-SPS, 5G OFDMA)
 # =========================================================================
@@ -330,9 +357,7 @@ def _solve_dsrc_csma(
     )
 
     # Channel-average payload airtime per packet (exact for uniform & mixed sizes)
-    avg_payload_ms = max(0.0, (utilization * tx_interval_ms) / n)
-    if packet_size_bytes is not None and avg_payload_ms <= 0.0:
-        avg_payload_ms = (packet_size_bytes * 8.0) / bits_per_ms
+    avg_payload_ms = (utilization * tx_interval_ms) / n
     t_data_ms = phy_hdr_ms + avg_payload_ms + (mac_hdr_bytes * 8.0) / bits_per_ms
 
     if broadcast:
@@ -884,6 +909,150 @@ def allocate_channel(
     return results
 
 
+def compute_pc5_sps_latency_ms(
+    base_latency: float,
+    packet_size: int,
+    utilization: float,
+    n_vehicles: int,
+    sps_allocation: ChannelAllocation,
+    tx_interval_ms: Optional[int] = None,
+) -> float:
+    """Compute PC5 Mode 4 latency using stateful SB-SPS allocation outcomes."""
+    if n_vehicles <= 1:
+        return base_latency
+
+    pc5_cfg = get_phy_config(RATType.PC5)
+    rri_ms = (
+        tx_interval_ms
+        if tx_interval_ms is not None
+        else get_tx_interval_ms(RATType.PC5)
+    )
+    t1_ms = float(pc5_cfg.get("sps_t1_ms", 4.0))
+    subframe_ms = float(pc5_cfg.get("subframe_duration_ms", 1.0))
+    _, _, subframes_per_pkt, _, _ = _pc5_slot_geometry(
+        pc5_cfg,
+        rri_ms,
+        packet_size_bytes=packet_size,
+        utilization=utilization,
+        n_vehicles=n_vehicles,
+    )
+    reselect_delay = (0.5 * (t1_ms + rri_ms)) if sps_allocation.reselected else 0.0
+    multi_sf_delay = (subframes_per_pkt - 1) * subframe_ms
+    collision_delay = (0.25 * (t1_ms + rri_ms)) if sps_allocation.collision else 0.0
+    overload_delay = max(0.0, utilization - 1.0) * rri_ms * 0.5
+    return (
+        base_latency
+        + reselect_delay
+        + multi_sf_delay
+        + collision_delay
+        + overload_delay
+    )
+
+
+def compute_contention_qos(
+    base_pdr: float,
+    base_latency: float,
+    utilization: float,
+    rat: RATType,
+    n_vehicles: int,
+    tx_interval_ms: Optional[int] = None,
+    packet_size_bytes: Optional[int] = None,
+) -> Tuple[float, float]:
+    """Compute contention-adjusted ``(pdr, latency_ms)`` in a single MAC/PHY solve.
+
+    Equivalent to calling ``(compute_contention_pdr(...), compute_contention_latency(...))``
+    while avoiding solving DSRC CSMA or PC5 SB-SPS twice per candidate RAT.
+    """
+    if n_vehicles <= 1:
+        return base_pdr, base_latency
+
+    config = get_phy_config(rat)
+    tx_interval = (
+        tx_interval_ms if tx_interval_ms is not None else get_tx_interval_ms(rat)
+    )
+
+    if rat.value == "5g":
+        pdr = (
+            base_pdr
+            if (base_pdr <= 0.0 or utilization <= 1.0)
+            else base_pdr / utilization
+        )
+        slot_ms = float(config.get("slot_duration_ms", 1.0))
+        max_ues_per_slot = max(1, int(config.get("max_ues_per_slot", 8)))
+        queue_mult = float(config.get("queue_multiplier", 2))
+        multiplex_delay = slot_ms * (n_vehicles - 1) / (2.0 * max_ues_per_slot)
+        max_queue_delay = queue_mult * tx_interval
+
+        if utilization <= 0.0:
+            queue_delay = 0.0
+        elif utilization < 1.0:
+            avg_svc_ms = max(slot_ms, (utilization * tx_interval) / n_vehicles)
+            queue_delay = min(
+                max_queue_delay,
+                (utilization / (2.0 * max(1e-3, 1.0 - utilization))) * avg_svc_ms,
+            )
+        else:
+            queue_delay = max_queue_delay
+        return pdr, base_latency + multiplex_delay + queue_delay
+
+    if rat.value == "pc5":
+        n_csr, _, subframes_per_pkt, n_subframes, _ = _pc5_slot_geometry(
+            config,
+            tx_interval,
+            packet_size_bytes=packet_size_bytes,
+            utilization=utilization,
+            n_vehicles=n_vehicles,
+        )
+        rc_min, rc_max = _pc5_rc_bounds(config, tx_interval)
+        e_rc = 0.5 * (rc_min + rc_max)
+        p_keep = float(config.get("sps_p_keep", 0.0))
+        p_res = max(0.0, min(1.0, (1.0 - p_keep) / max(1.0, e_rc)))
+        t1_ms = float(config.get("sps_t1_ms", 4.0))
+        subframe_ms = float(config.get("subframe_duration_ms", 1.0))
+
+        p_coll = _sbsps_collision_probability(
+            n_vehicles=n_vehicles,
+            n_csr=n_csr,
+            rri_ms=tx_interval,
+            p_keep=p_keep,
+            top_k_frac=float(config.get("sps_candidate_ratio", 0.2)),
+            rc_min=rc_min,
+            rc_max=rc_max,
+        )
+        if base_pdr <= 0.0:
+            pdr = base_pdr
+        else:
+            p_success = 1.0 - p_coll
+            if config.get("half_duplex", False):
+                delta_hd = min(1.0, subframes_per_pkt / max(1, n_subframes))
+                p_success *= 1.0 - delta_hd
+            pdr = base_pdr * max(0.0, p_success)
+
+        reselect_delay = p_res * 0.5 * (t1_ms + tx_interval)
+        multi_sf_delay = (subframes_per_pkt - 1) * subframe_ms
+        collision_delay = p_coll * 0.25 * (t1_ms + tx_interval)
+        overload_delay = max(0.0, utilization - 1.0) * tx_interval * 0.5
+        latency = (
+            base_latency
+            + reselect_delay
+            + multi_sf_delay
+            + collision_delay
+            + overload_delay
+        )
+        return pdr, latency
+
+    # DSRC (802.11p CSMA/CA): single non-saturated Malone/Yao solve for both PDR and delay
+    p_coll, contention_delay_ms, _ = _solve_dsrc_csma(
+        n_vehicles,
+        utilization,
+        tx_interval,
+        config,
+        packet_size_bytes=packet_size_bytes,
+    )
+    pdr = base_pdr if base_pdr <= 0.0 else base_pdr * max(0.0, 1.0 - p_coll)
+    return pdr, base_latency + contention_delay_ms
+
+
 def compute_contention_pdr(
     base_pdr: float,
     utilization: float,
@@ -914,52 +1083,16 @@ def compute_contention_pdr(
     Returns:
         Contention-adjusted PDR
     """
-    if n_vehicles <= 1 or base_pdr <= 0.0:
-        return base_pdr
-
-    config = get_phy_config(rat)
-    tx_interval = (
-        tx_interval_ms if tx_interval_ms is not None else get_tx_interval_ms(rat)
-    )
-
-    if rat.value == "5g":
-        if utilization <= 1.0:
-            return base_pdr
-        return base_pdr / utilization
-
-    if rat.value == "pc5":
-        n_csr, _, subframes_per_pkt, n_subframes, _ = _pc5_slot_geometry(
-            config,
-            tx_interval,
-            packet_size_bytes=packet_size_bytes,
-            utilization=utilization,
-            n_vehicles=n_vehicles,
-        )
-        rc_min, rc_max = _pc5_rc_bounds(config, tx_interval)
-        p_coll = _sbsps_collision_probability(
-            n_vehicles=n_vehicles,
-            n_csr=n_csr,
-            rri_ms=tx_interval,
-            p_keep=float(config.get("sps_p_keep", 0.0)),
-            top_k_frac=float(config.get("sps_candidate_ratio", 0.2)),
-            rc_min=rc_min,
-            rc_max=rc_max,
-        )
-        p_success = 1.0 - p_coll
-        if config.get("half_duplex", False):
-            delta_hd = min(1.0, subframes_per_pkt / max(1, n_subframes))
-            p_success *= 1.0 - delta_hd
-        return base_pdr * max(0.0, p_success)
-
-    # DSRC (802.11p CSMA/CA)
-    p_coll, _, _ = _solve_dsrc_csma(
-        n_vehicles,
-        utilization,
-        tx_interval,
-        config,
+    pdr, _ = compute_contention_qos(
+        base_pdr=base_pdr,
+        base_latency=0.0,
+        utilization=utilization,
+        rat=rat,
+        n_vehicles=n_vehicles,
+        tx_interval_ms=tx_interval_ms,
         packet_size_bytes=packet_size_bytes,
     )
-    return base_pdr * max(0.0, 1.0 - p_coll)
+    return pdr
 
 
 def compute_contention_latency(
@@ -989,77 +1122,13 @@ def compute_contention_latency(
     Returns:
         Latency with contention delay added (ms)
     """
-    if n_vehicles <= 1:
-        return base_latency
-
-    config = get_phy_config(rat)
-    tx_interval = (
-        tx_interval_ms if tx_interval_ms is not None else get_tx_interval_ms(rat)
-    )
-
-    if rat.value == "5g":
-        slot_ms = float(config.get("slot_duration_ms", 1.0))
-        max_ues_per_slot = max(1, int(config.get("max_ues_per_slot", 8)))
-        queue_mult = float(config.get("queue_multiplier", 2))
-        multiplex_delay = slot_ms * (n_vehicles - 1) / (2.0 * max_ues_per_slot)
-        max_queue_delay = queue_mult * tx_interval
-
-        if utilization <= 0.0:
-            queue_delay = 0.0
-        elif utilization < 1.0:
-            avg_svc_ms = max(slot_ms, (utilization * tx_interval) / n_vehicles)
-            queue_delay = min(
-                max_queue_delay,
-                (utilization / (2.0 * max(1e-3, 1.0 - utilization))) * avg_svc_ms,
-            )
-        else:
-            queue_delay = max_queue_delay
-        return base_latency + multiplex_delay + queue_delay
-
-    if rat.value == "pc5":
-        n_csr, _, subframes_per_pkt, _, _ = _pc5_slot_geometry(
-            config,
-            tx_interval,
-            packet_size_bytes=packet_size_bytes,
-            utilization=utilization,
-            n_vehicles=n_vehicles,
-        )
-        rc_min, rc_max = _pc5_rc_bounds(config, tx_interval)
-        e_rc = 0.5 * (rc_min + rc_max)
-        p_keep = float(config.get("sps_p_keep", 0.0))
-        p_res = max(0.0, min(1.0, (1.0 - p_keep) / max(1.0, e_rc)))
-        t1_ms = float(config.get("sps_t1_ms", 4.0))
-        subframe_ms = float(config.get("subframe_duration_ms", 1.0))
-
-        p_coll = _sbsps_collision_probability(
-            n_vehicles=n_vehicles,
-            n_csr=n_csr,
-            rri_ms=tx_interval,
-            p_keep=p_keep,
-            top_k_frac=float(config.get("sps_candidate_ratio", 0.2)),
-            rc_min=rc_min,
-            rc_max=rc_max,
-        )
-        # Expected selection window alignment on reselection + multi-subframe span
-        # + collision re-sensing + DCC/CR deferral when overloaded
-        reselect_delay = p_res * 0.5 * (t1_ms + tx_interval)
-        multi_sf_delay = (subframes_per_pkt - 1) * subframe_ms
-        collision_delay = p_coll * 0.25 * (t1_ms + tx_interval)
-        overload_delay = max(0.0, utilization - 1.0) * tx_interval * 0.5
-        return (
-            base_latency
-            + reselect_delay
-            + multi_sf_delay
-            + collision_delay
-            + overload_delay
-        )
-
-    # DSRC (802.11p CSMA/CA): busy-slot backoff freeze + M/G/1 queue delay
-    _, contention_delay_ms, _ = _solve_dsrc_csma(
-        n_vehicles,
-        utilization,
-        tx_interval,
-        config,
+    _, latency = compute_contention_qos(
+        base_pdr=1.0,
+        base_latency=base_latency,
+        utilization=utilization,
+        rat=rat,
+        n_vehicles=n_vehicles,
+        tx_interval_ms=tx_interval_ms,
         packet_size_bytes=packet_size_bytes,
     )
-    return base_latency + contention_delay_ms
+    return latency

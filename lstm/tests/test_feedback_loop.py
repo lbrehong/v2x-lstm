@@ -810,8 +810,17 @@ class TestRunFeedbackLoop:
                 retrain_interval=9999,
             )
 
-        # 5 rows were UNAVAILABLE, so processed count should be 20
-        assert summary["processed"] == 20
+        # 5 rows were UNAVAILABLE: counted in processed/total_packets as failed outages
+        assert summary["processed"] == 25
+        assert summary["unavailable_packets"] == 5
+        assert summary["rat_NaN"] == 5
+        assert summary["successful"] <= 20
+        assert summary["achieved_pdr"] <= 20 / 25
+        log_df = pd.read_csv(
+            os.path.join(output_dir, "feedback_loop_log.csv"), keep_default_na=False
+        )
+        assert (log_df["selected_rat"] == "NaN").sum() == 5
+        assert summary["mean_sim_latency"] > 0.0
 
     def test_no_rat_switches_when_same_rat(self, super_merged_csv, tmp_path):
         """If API always selects the same RAT, rat_switches should be zero."""
@@ -1617,8 +1626,12 @@ class TestRunMultiVehicleLoop:
                 num_vehicles=3,
             )
 
-        # 25 rows * 3 vehicles = 75 calls, every 3rd skipped = 50 processed
-        assert summary["total_packets"] == 50
+        # 25 rows * 3 vehicles = 75 calls; every 3rd is UNAVAILABLE (counted as outage)
+        assert summary["total_packets"] == 75
+        assert summary["unavailable_packets"] == 25
+        assert summary["rat_NaN"] == 25
+        assert summary["successful_packets"] <= 50
+        assert summary["achieved_pdr"] <= 50 / 75
 
     def test_phase25_incremental_offload_below_unity_utilization(
         self, super_merged_csv, tmp_path
@@ -2387,8 +2400,16 @@ class TestFeedbackLoopCatastrophic3:
         assert first_ctx[RATType.FiveG][0] == 1  # 0 current + 1 migrating vehicle
         assert first_ctx[RATType.DSRC][0] == 1  # 0 current + 1 migrating vehicle
 
-        # 2. UNAVAILABLE in Phase 2.5 vacated the vehicle (1 fewer packet than 25 * 18)
-        assert summary["total_packets"] == 25 * num_vehicles - 1
+        # 2. UNAVAILABLE in Phase 2.5 vacated the contended RAT and counted as 1 outage
+        assert summary["total_packets"] == 25 * num_vehicles
+        assert summary["unavailable_packets"] == 1
+        assert summary["rat_NaN"] == 1
+        ct_df = pd.read_csv(os.path.join(out_dir, "feedback_multi_contention.csv"))
+        # Step 0 had 1 vehicle vacate -> active vehicles across all RATs = num_vehicles - 1
+        assert (
+            ct_df.loc[0, "n_dsrc"] + ct_df.loc[0, "n_pc5"] + ct_df.loc[0, "n_5g"]
+            == num_vehicles - 1
+        )
 
         # 3. Every vehicle's total DTMC transitions across all RATs <= number of steps (25)
         for v, qs in enumerate(created_qsims):
@@ -2474,3 +2495,109 @@ class TestFeedbackLoopCatastrophic3:
         assert pdr_ovf == 0.0
         assert tx_called["flag"] is False
         assert qsim.metrics.dropped_packets == 1
+
+    def test_retrain_log_reports_post_epoch_eval_and_rollback_loss(self):
+        """_retrain_model must log eval_after on accept, eval_before on rollback, plus train_epoch_loss."""
+        from scripts.feedback_loop import _retrain_model
+
+        helper = TestRetrainModel()
+        mock_api, _, x, y_lat, y_pdr = helper._make_real_retrain_setup("5g", 20, 6)
+
+        # Case 1: Normal update (loss decreases 0.10 -> 0.06)
+        log_ok = []
+        eval_ok = [
+            {
+                "loss": 0.10,
+                "latency_ms_loss": 0.04,
+                "pdr_loss": 0.04,
+                "latency_ms_rmse": 0.2,
+                "pdr_rmse": 0.2,
+            },
+            {
+                "loss": 0.06,
+                "latency_ms_loss": 0.02,
+                "pdr_loss": 0.027,
+                "latency_ms_rmse": 0.14,
+                "pdr_rmse": 0.16,
+            },
+        ]
+        with patch("scripts.feedback_loop.evaluate_torch", side_effect=eval_ok):
+            _retrain_model(mock_api, "5g", x, y_lat, y_pdr, cycle=1, retrain_log=log_ok)
+        assert log_ok[0]["rolled_back"] is False
+        assert log_ok[0]["loss_after"] == pytest.approx(0.06)
+        assert "train_epoch_loss" in log_ok[0]
+
+        # Case 2: Rollback (loss spikes 0.05 -> 0.20) -> loss_after must match restored eval_before
+        log_rb = []
+        eval_rb = [
+            {
+                "loss": 0.05,
+                "latency_ms_loss": 0.02,
+                "pdr_loss": 0.02,
+                "latency_ms_rmse": 0.14,
+                "pdr_rmse": 0.14,
+            },
+            {
+                "loss": 0.20,
+                "latency_ms_loss": 0.08,
+                "pdr_loss": 0.08,
+                "latency_ms_rmse": 0.28,
+                "pdr_rmse": 0.28,
+            },
+        ]
+        with patch("scripts.feedback_loop.evaluate_torch", side_effect=eval_rb):
+            _retrain_model(mock_api, "5g", x, y_lat, y_pdr, cycle=2, retrain_log=log_rb)
+        assert log_rb[0]["rolled_back"] is True
+        assert log_rb[0]["loss_after"] == pytest.approx(0.05)
+
+    def test_multi_vehicle_tx_uses_perturbed_state_v_and_non_negative_time(
+        self, super_merged_csv, tmp_path
+    ):
+        """Multi-vehicle TX must use perturbed state_v PDR (not base_state) and clamp sim_time >= 0."""
+        from scripts.feedback_loop import run_multi_vehicle_loop
+
+        mock_api = TestRunMultiVehicleLoop()._make_mock_api()
+        seen_pdrs = []
+
+        def spy_tx(
+            rat,
+            packet_size,
+            predicted_pdr,
+            base_packet_size,
+            correction_exponent,
+            n_vehicles_on_rat,
+            utilization,
+            tx_interval_ms=None,
+            sps_allocation=None,
+        ):
+            seen_pdrs.append(predicted_pdr)
+            return True, 10.0, predicted_pdr
+
+        out_dir = str(tmp_path / "out_pert")
+        model_dir = str(tmp_path / "models")
+        with patch(
+            "scripts.feedback_loop.RATSelectionAPI", return_value=mock_api
+        ), patch(
+            "scripts.feedback_loop._simulate_tx_with_contention", side_effect=spy_tx
+        ), patch(
+            "scripts.feedback_loop.MODEL_DIR", model_dir
+        ):
+            run_multi_vehicle_loop(
+                input_csv=super_merged_csv,
+                model_type="lstm",
+                seed=42,
+                retrain_interval=9999,
+                num_vehicles=5,
+                enable_contention=False,
+                enable_dtmc=False,
+                run_variants=False,
+                output_dir=out_dir,
+            )
+
+        log_df = pd.read_csv(
+            os.path.join(out_dir, "feedback_multi_baseline_no_dtmc_log.csv")
+        )
+        # First 5 TXs (step 0 across 5 vehicles) must see perturbed per-vehicle PDRs (not all identical)
+        assert len(set(round(p, 6) for p in seen_pdrs[:5])) > 1
+        # Timestamps at sim_time=0.0 must be clamped >= 0.0
+        assert (log_df["sim_time"] >= 0.0).all()

@@ -9,6 +9,7 @@ Tests cover:
 - Moving window PDR calculation
 - PDR correction for packet size
 """
+
 import pytest
 import numpy as np
 import sys
@@ -18,13 +19,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 try:
     import simpy
+
     SIMPY_AVAILABLE = True
 except ImportError:
     SIMPY_AVAILABLE = False
 
 pytestmark = pytest.mark.skipif(
     not SIMPY_AVAILABLE,
-    reason="SimPy not installed. Install with: sudo apt install python3-simpy3"
+    reason="SimPy not installed. Install with: sudo apt install python3-simpy3",
 )
 
 from api_types import RATType
@@ -41,6 +43,11 @@ class TestPDRCorrection:
         """Same packet size should return same PDR."""
         pdr = correct_pdr_for_packet_size(0.95, 1000, 1000, 0.8)
         assert pdr == 0.95
+
+    def test_same_size_perfect_pdr_stays_one(self):
+        """Baseline packet size with PDR=1.0 must stay 1.0, while larger packets still degrade."""
+        assert correct_pdr_for_packet_size(1.0, 1024, 1024, 1.0) == 1.0
+        assert correct_pdr_for_packet_size(1.0, 1024, 2048, 1.0) < 1.0
 
     def test_larger_packet_lower_pdr(self):
         """Larger packets should have lower PDR."""

@@ -39,7 +39,7 @@ from config import (
     create_rsrp_5g_scaler,
     create_rsrp_dsrc_scaler,
 )
-from queuesim.phy_layer import compute_contention_pdr, compute_contention_latency
+from queuesim.phy_layer import compute_contention_qos
 from utils import get_latest_model
 from learning.model_torch import load_torch_model, fit_torch, evaluate_torch
 
@@ -428,18 +428,12 @@ class RATSelectionAPI:
                 effective_pdr = pred_pdr
                 if contention_context and rat_enum in contention_context:
                     n_veh, util = contention_context[rat_enum]
-                    effective_pdr = compute_contention_pdr(
+                    effective_pdr, effective_lat = compute_contention_qos(
                         pred_pdr,
-                        util,
-                        rat_enum,
-                        n_veh,
-                        tx_interval_ms=tx_interval_ms,
-                    )
-                    effective_lat = compute_contention_latency(
                         pred_lat,
                         util,
-                        n_veh,
                         rat_enum,
+                        n_veh,
                         tx_interval_ms=tx_interval_ms,
                     )
 

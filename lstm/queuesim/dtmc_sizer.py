@@ -5,6 +5,7 @@ Implements a state machine that adjusts packet size based on observed PDR.
 Includes a PDR correction model for translating predictions made at one
 packet size to estimates at a different packet size.
 """
+
 from typing import Optional, List, Dict, Tuple
 
 import numpy as np
@@ -12,7 +13,8 @@ import numpy as np
 from api_types import RATType
 from config import (
     DTMC_PACKET_SIZES,
-    DTMC_THRESHOLD_HIGH, DTMC_THRESHOLD_LOW,
+    DTMC_THRESHOLD_HIGH,
+    DTMC_THRESHOLD_LOW,
     DTMC_WINDOW_SECONDS,
     DEFAULT_TX_INTERVAL_MS,
     PDR_CORRECTION_EXPONENT,
@@ -67,11 +69,15 @@ class DTMCPacketSizer:
 
         # Moving window for PDR: store (timestamp, success) tuples
         self.window_seconds = window_seconds
-        self.window_size = int(window_seconds * tx_rate_hz)  # ~50 samples for 1s at 50Hz
+        self.window_size = int(
+            window_seconds * tx_rate_hz
+        )  # ~50 samples for 1s at 50Hz
         self.pdr_history: List[Tuple[float, bool]] = []  # (timestamp, delivered)
 
         # History for analysis
-        self.history: List[Tuple[int, int, float, str]] = []  # (step, state, pdr, action)
+        self.history: List[Tuple[int, int, float, str]] = (
+            []
+        )  # (step, state, pdr, action)
 
     @property
     def current_size(self) -> int:
@@ -101,9 +107,7 @@ class DTMCPacketSizer:
         # Trim old entries outside window
         if len(self.pdr_history) > self.window_size * 2:
             cutoff_time = timestamp - self.window_seconds
-            self.pdr_history = [
-                (t, d) for t, d in self.pdr_history if t >= cutoff_time
-            ]
+            self.pdr_history = [(t, d) for t, d in self.pdr_history if t >= cutoff_time]
 
     def get_window_pdr(self, current_time: float) -> Optional[float]:
         """
@@ -187,7 +191,7 @@ def correct_pdr_for_packet_size(
     base_pdr: float,
     base_size: int,
     target_size: int,
-    correction_exponent: float = PDR_CORRECTION_EXPONENT
+    correction_exponent: float = PDR_CORRECTION_EXPONENT,
 ) -> float:
     """
     Apply packet size correction to PDR estimate.
@@ -214,9 +218,11 @@ def correct_pdr_for_packet_size(
     if base_pdr <= 0:
         return 0.0
 
-    # Cap at 0.999 so the correction remains sensitive when PDR ≈ 1.0.
-    # A measured PDR of 1.0 means "no losses observed", not BER = 0;
-    # capping preserves the power-law relationship for larger packets.
+    if target_size == base_size:
+        return float(min(1.0, base_pdr))
+
+    # Cap at 0.999 only when scaling away from base_size so the power-law
+    # remains sensitive to larger packet sizes when observed PDR == 1.0.
     base_pdr = min(base_pdr, 0.999)
 
     # Size ratio determines the exponent
@@ -226,7 +232,7 @@ def correct_pdr_for_packet_size(
 
     # Apply power-law correction with scaling
     # PDR_new = PDR_base ^ (size_ratio ^ exponent)
-    effective_exponent = size_ratio ** correction_exponent
-    corrected_pdr = base_pdr ** effective_exponent
+    effective_exponent = size_ratio**correction_exponent
+    corrected_pdr = base_pdr**effective_exponent
 
     return max(0.0, min(1.0, corrected_pdr))

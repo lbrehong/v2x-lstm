@@ -66,6 +66,7 @@ from queuesim.phy_layer import (
     get_queue_capacity_packets,
     get_max_packet_size,
     calculate_tx_time_ms,
+    compute_link_latency_ms,
     get_base_latency_ms,
 )
 from queuesim.dtmc_sizer import DTMCPacketSizer, correct_pdr_for_packet_size
@@ -171,17 +172,16 @@ class QueueSimulator:
 
         Implements QueueSimulatorAPI.get_queue_context()
         """
-        # Calculate PDR trend
+        # Calculate PDR trend using split-window mean difference so all
+        # outcomes in the window contribute (not just the two endpoints)
         if len(self.recent_pdrs) < 2:
             pdr_trend = 0.0
         else:
-            # Simple linear trend
             recent = self.recent_pdrs[-self.pdr_window :]
-            if len(recent) >= 2:
-                trend = (recent[-1] - recent[0]) / len(recent)
-                pdr_trend = max(-1.0, min(1.0, trend * 10))  # Scale to [-1, 1]
-            else:
-                pdr_trend = 0.0
+            mid = len(recent) // 2
+            first_mean = sum(recent[:mid]) / mid
+            second_mean = sum(recent[mid:]) / (len(recent) - mid)
+            pdr_trend = max(-1.0, min(1.0, second_mean - first_mean))
 
         # Calculate urgency based on max per-RAT queue depth
         max_depth = max(self._queue_depth.values()) if self._queue_depth else 0
@@ -446,10 +446,8 @@ class IntegratedQueueSimulator:
         self.base_packet_size = base_packet_size
         self.correction_exponent = correction_exponent
         self.enforce_phy_limits = enforce_phy_limits
-
-        if seed is not None:
-            random.seed(seed)
-            np.random.seed(seed)
+        self._seed = seed
+        self._rng = random.Random(seed)
 
         # Queue simulator component
         self.queue_sim = QueueSimulator(
@@ -563,37 +561,29 @@ class IntegratedQueueSimulator:
             self.correction_exponent,
         )
 
-        # Simulate success/failure
-        success = random.random() < corrected_pdr
-
-        # Calculate TX time using PHY model
-        tx_time_ms = calculate_tx_time_ms(packet_size, rat)
-
-        # Get base latency from PHY config
-        base_latency = get_base_latency_ms(rat)
-
-        # Add variability (jitter) - more for contention-based access (DSRC)
-        if rat == RATType.DSRC:
-            jitter_factor = 0.5 + random.random()  # Higher variance
-        else:
-            jitter_factor = 0.8 + 0.4 * random.random()  # Lower variance
-
-        # Size-dependent component
-        size_factor = packet_size / self.base_packet_size
+        # Simulate success/failure using instance-local RNG
+        success = self._rng.random() < corrected_pdr
 
         # Link latency = base + tx_time + size adjustment + jitter
-        link_latency = (
-            (base_latency + tx_time_ms) * jitter_factor * (0.95 + 0.1 * size_factor)
+        link_latency, tx_time_ms = compute_link_latency_ms(
+            rat, packet_size, self.base_packet_size, rng=self._rng
         )
 
         return success, link_latency, tx_time_ms, corrected_pdr
 
-    def _packet_generator(self, env: simpy.Environment, arrival_queue: simpy.Store):
+    def _packet_generator(
+        self,
+        env: simpy.Environment,
+        arrival_queue: simpy.Store,
+        max_packets: Optional[int] = None,
+    ):
         """SimPy process: Generate packets at specified rate into arrival queue."""
         interval = 1.0 / self.arrival_rate_hz
         packet_id = 0
 
-        while not self._stop_simulation:
+        while not self._stop_simulation and (
+            max_packets is None or packet_id < max_packets
+        ):
             yield env.timeout(interval)
             if self._stop_simulation:
                 break
@@ -604,6 +594,9 @@ class IntegratedQueueSimulator:
             }
             yield arrival_queue.put(packet)
             packet_id += 1
+
+        if max_packets is not None and packet_id >= max_packets:
+            self._stop_simulation = True
 
     def _router(self, env: simpy.Environment, arrival_queue: simpy.Store):
         """SimPy process: Route packets to per-RAT queues after RAT selection + sizing."""
@@ -817,6 +810,8 @@ class IntegratedQueueSimulator:
         self.results = []
         self._stop_simulation = False
         self._tx_times: List[float] = []
+        if self._seed is not None:
+            self._rng = random.Random(self._seed)
 
         # Determine run length
         if duration is None and max_packets is None:
@@ -825,10 +820,9 @@ class IntegratedQueueSimulator:
             else:
                 duration = 100.0
 
-        if max_packets is not None:
-            # Calculate duration based on packet count and arrival rate
-            # Add buffer for processing time
-            duration = max_packets / self.arrival_rate_hz * 2.0
+        if duration is None and max_packets is not None:
+            # Upper time bound with processing buffer; _packet_generator enforces exact max_packets
+            duration = max(1.0, max_packets / self.arrival_rate_hz * 2.0)
 
         # Create SimPy environment
         self.env = simpy.Environment()
@@ -842,7 +836,7 @@ class IntegratedQueueSimulator:
         }
 
         # Start processes: 1 generator, 1 router, 3 per-RAT processors
-        self.env.process(self._packet_generator(self.env, arrival_queue))
+        self.env.process(self._packet_generator(self.env, arrival_queue, max_packets))
         self.env.process(self._router(self.env, arrival_queue))
         for rat in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
             self.env.process(self._rat_processor(self.env, rat))
