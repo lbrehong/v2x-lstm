@@ -20,8 +20,8 @@ from typing import Optional, Dict, Callable
 import pandas as pd
 
 from api_types import RATType, NetworkState, QueueContext, RATDecision
+import config
 from selection.api import RATSelectionAPI
-from config import OUTPUT_DIR
 from utils import (
     safe_float as _safe_float,
     row_to_network_state as _row_to_network_state,
@@ -567,7 +567,7 @@ def main():
     args = parser.parse_args()
 
     if args.mode == "batch":
-        output = args.output or os.path.join(OUTPUT_DIR, "rat_decisions.csv")
+        output = args.output or os.path.join(config.OUTPUT_DIR, "rat_decisions.csv")
         process_batch(args.input, output, args.model_type)
 
     elif args.mode == "exchange":
@@ -579,7 +579,7 @@ def main():
         coordinator.run_coordinator(args.input, output)
 
     elif args.mode == "append":
-        log_dir = args.output or OUTPUT_DIR
+        log_dir = args.output or config.OUTPUT_DIR
         logger = AppendOnlyLogger(log_dir, args.model_type)
         logger.process_input_data(args.input)
 

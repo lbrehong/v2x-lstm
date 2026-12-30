@@ -486,12 +486,14 @@ def run_feedback_loop(
     enable_dtmc: bool = True,
     enable_pqos: bool = True,
     device: str = "cpu",
+    output_dir: Optional[str] = None,
 ):
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
 
-    ensure_dir_exists(config.OUTPUT_DIR)
+    out_dir = output_dir or config.OUTPUT_DIR
+    ensure_dir_exists(out_dir)
     ensure_dir_exists(MODEL_DIR)
 
     # Load data
@@ -716,13 +718,13 @@ def run_feedback_loop(
     # ----- Save outputs -----
 
     # Row-level log
-    log_path = os.path.join(config.OUTPUT_DIR, "feedback_loop_log.csv")
+    log_path = os.path.join(out_dir, "feedback_loop_log.csv")
     pd.DataFrame(row_log).to_csv(log_path, index=False)
     print(f"\nRow log saved to {log_path}")
 
     # Retraining log
     if retrain_log:
-        rt_path = os.path.join(config.OUTPUT_DIR, "feedback_loop_retraining_log.csv")
+        rt_path = os.path.join(out_dir, "feedback_loop_retraining_log.csv")
         pd.DataFrame(retrain_log).to_csv(rt_path, index=False)
         print(f"Retraining log saved to {rt_path}")
 
@@ -759,7 +761,7 @@ def run_feedback_loop(
                 }
             )
     if dtmc_rows:
-        dtmc_path = os.path.join(config.OUTPUT_DIR, "feedback_dtmc_transitions.csv")
+        dtmc_path = os.path.join(out_dir, "feedback_dtmc_transitions.csv")
         pd.DataFrame(dtmc_rows).to_csv(dtmc_path, index=False)
         print(f"DTMC transitions saved to {dtmc_path}")
 
@@ -799,7 +801,7 @@ def run_feedback_loop(
         **{f"rat_{k}": v for k, v in rat_dist.items()},
         **dtmc_stats,
     }
-    summary_path = os.path.join(config.OUTPUT_DIR, "feedback_loop_summary.csv")
+    summary_path = os.path.join(out_dir, "feedback_loop_summary.csv")
     pd.DataFrame([summary]).to_csv(summary_path, index=False)
     print(f"Summary saved to {summary_path}")
 
@@ -847,6 +849,7 @@ def run_multi_vehicle_loop(
     enable_pqos: bool = True,
     run_variants: bool = True,
     device: str = "cpu",
+    output_dir: Optional[str] = None,
 ):
     """Run multi-vehicle platoon simulation with optional contention mitigation.
 
@@ -862,7 +865,8 @@ def run_multi_vehicle_loop(
         random.seed(seed)
         np.random.seed(seed)
 
-    ensure_dir_exists(config.OUTPUT_DIR)
+    out_dir = output_dir or config.OUTPUT_DIR
+    ensure_dir_exists(out_dir)
     ensure_dir_exists(MODEL_DIR)
 
     tag = ""
@@ -1376,15 +1380,13 @@ def run_multi_vehicle_loop(
     # ----- Save outputs -----
 
     # Row-level log
-    log_path = os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_log.csv")
+    log_path = os.path.join(out_dir, f"feedback_multi{tag}_log.csv")
     pd.DataFrame(row_log).to_csv(log_path, index=False)
     print(f"\nRow log saved to {log_path}")
 
     # Retraining log
     if retrain_log:
-        rt_path = os.path.join(
-            config.OUTPUT_DIR, f"feedback_multi{tag}_retraining_log.csv"
-        )
+        rt_path = os.path.join(out_dir, f"feedback_multi{tag}_retraining_log.csv")
         pd.DataFrame(retrain_log).to_csv(rt_path, index=False)
         print(f"Retraining log saved to {rt_path}")
 
@@ -1400,7 +1402,7 @@ def run_multi_vehicle_loop(
                 print(f"Final retrained model saved to {save_path}")
 
     # Contention log
-    ct_path = os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_contention.csv")
+    ct_path = os.path.join(out_dir, f"feedback_multi{tag}_contention.csv")
     pd.DataFrame(contention_log).to_csv(ct_path, index=False)
     print(f"Contention log saved to {ct_path}")
 
@@ -1421,9 +1423,7 @@ def run_multi_vehicle_loop(
                     }
                 )
     if dtmc_rows:
-        dtmc_path = os.path.join(
-            config.OUTPUT_DIR, f"feedback_multi{tag}_dtmc_transitions.csv"
-        )
+        dtmc_path = os.path.join(out_dir, f"feedback_multi{tag}_dtmc_transitions.csv")
         pd.DataFrame(dtmc_rows).to_csv(dtmc_path, index=False)
         print(f"DTMC transitions saved to {dtmc_path}")
 
@@ -1497,11 +1497,11 @@ def run_multi_vehicle_loop(
         **dtmc_agg,
     }
 
-    summary_path = os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_summary.csv")
+    summary_path = os.path.join(out_dir, f"feedback_multi{tag}_summary.csv")
     # Save summary + per-vehicle detail
     pd.DataFrame([summary]).to_csv(summary_path, index=False)
     pd.DataFrame(per_vehicle_rows).to_csv(
-        os.path.join(config.OUTPUT_DIR, f"feedback_multi{tag}_per_vehicle.csv"),
+        os.path.join(out_dir, f"feedback_multi{tag}_per_vehicle.csv"),
         index=False,
     )
     print(f"Summary saved to {summary_path}")
@@ -1582,6 +1582,7 @@ def run_multi_vehicle_loop(
                 enable_pqos=p_flag,
                 run_variants=False,
                 device=device,
+                output_dir=out_dir,
             )
 
     return summary
@@ -1611,7 +1612,12 @@ def main():
     )
     parser.add_argument("--base_packet_size", type=int, default=1024)
     parser.add_argument(
-        "--correction_exponent", type=float, default=PDR_CORRECTION_EXPONENT
+        "--correction_exponent",
+        "--correction_exp",
+        "--correction-exp",
+        dest="correction_exponent",
+        type=float,
+        default=PDR_CORRECTION_EXPONENT,
     )
     parser.add_argument(
         "--num_vehicles",
@@ -1621,6 +1627,8 @@ def main():
     )
     parser.add_argument(
         "--tx-interval",
+        "--tx_interval",
+        dest="tx_interval",
         type=int,
         default=None,
         help="Override TX interval in ms for all RATs (default: per-RAT from config)",
@@ -1641,6 +1649,12 @@ def main():
         default="cpu",
         help="PyTorch device for feedback loop models (default: cpu)",
     )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default=None,
+        help="Directory for output logs and summaries (default: config.OUTPUT_DIR)",
+    )
     args = parser.parse_args()
 
     if args.num_vehicles > 1:
@@ -1656,6 +1670,7 @@ def main():
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
             device=args.device,
+            output_dir=args.output_dir,
         )
     else:
         run_feedback_loop(
@@ -1669,6 +1684,7 @@ def main():
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
             device=args.device,
+            output_dir=args.output_dir,
         )
 
 

@@ -48,8 +48,8 @@ from api_types import (
     PacketSizeDecision,
     TransmissionOutcome,
 )
+import config
 from config import (
-    OUTPUT_DIR,
     DEFAULT_TX_INTERVAL_MS,
     get_tx_interval_ms,
     PDR_CORRECTION_EXPONENT,
@@ -1046,6 +1046,9 @@ def main():
     )
     parser.add_argument(
         "--correction-exp",
+        "--correction_exp",
+        "--correction_exponent",
+        dest="correction_exp",
         type=float,
         default=PDR_CORRECTION_EXPONENT,
         help=f"PDR correction exponent (default: {PDR_CORRECTION_EXPONENT})",
@@ -1061,7 +1064,7 @@ def main():
 
     args = parser.parse_args()
 
-    output = args.output or os.path.join(OUTPUT_DIR, "sim_results.csv")
+    output = args.output or os.path.join(config.OUTPUT_DIR, "sim_results.csv")
 
     run_standalone(
         input_csv=args.input,

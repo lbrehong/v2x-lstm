@@ -135,18 +135,21 @@ class TorchMetricsLogger:
     training log for the same rat/model_type during side-by-side comparisons.
     """
 
-    def __init__(self, filename, rat):
+    def __init__(self, filename, rat, output_dir=None):
         self.filename = filename
         self.rat = rat
+        self.output_dir = output_dir
         self.start_time = None
+
+    def _log_path(self):
+        out_dir = self.output_dir or config.OUTPUT_DIR
+        return os.path.join(out_dir, f"{self.filename}_{self.rat}_training_log_pt.csv")
 
     def set_model(self, model):
         pass
 
     def on_train_begin(self):
-        filepath = os.path.join(
-            config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv"
-        )
+        filepath = self._log_path()
         with open(filepath, mode="w", newline="") as file:
             writer = csv.writer(file)
             writer.writerow(
@@ -191,9 +194,7 @@ class TorchMetricsLogger:
         )
         total_val_rmse = np.sqrt(total_val_loss) if total_val_loss is not None else None
 
-        filepath = os.path.join(
-            config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv"
-        )
+        filepath = self._log_path()
         with open(filepath, mode="a", newline="") as file:
             writer = csv.writer(file)
             writer.writerow(
@@ -272,7 +273,15 @@ def parse_args():
 
 
 def train_single_model_torch(
-    model_type, timesteps, features, X_train, y_train_dict, rat, epochs, device="auto"
+    model_type,
+    timesteps,
+    features,
+    X_train,
+    y_train_dict,
+    rat,
+    epochs,
+    device="auto",
+    output_dir=None,
 ):
     """Build, train, and save a single PyTorch model (mirrors train_single_model)."""
     target_device = resolve_torch_device(device)
@@ -281,7 +290,7 @@ def train_single_model_torch(
     print(f"Training {display_name} model (PyTorch on {target_device})...")
 
     model = build_model_torch(model_type, timesteps, features, device=target_device)
-    metrics_logger = TorchMetricsLogger(model_type, rat)
+    metrics_logger = TorchMetricsLogger(model_type, rat, output_dir=output_dir)
     early_stopping = EarlyStopping(
         monitor="loss", patience=EARLY_STOPPING_PATIENCE, restore_best_weights=True
     )

@@ -25,6 +25,7 @@ Usage:
 """
 
 import argparse
+import os
 import sys
 import time
 from datetime import datetime
@@ -42,7 +43,7 @@ DEFAULT_MODELS = ["lstm", "gru", "rnn"]
 DEFAULT_RATS = ["5g", "pc5", "dsrc"]
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv=None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Batch runner: train models then sweep vehicle counts",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -122,12 +123,17 @@ def parse_args() -> argparse.Namespace:
     )
     opts.add_argument(
         "--correction_exp",
+        "--correction-exp",
+        "--correction_exponent",
+        dest="correction_exp",
         type=float,
         default=PDR_CORRECTION_EXPONENT,
         help=f"PDR correction exponent (default: {PDR_CORRECTION_EXPONENT})",
     )
     opts.add_argument(
         "--tx_interval",
+        "--tx-interval",
+        dest="tx_interval",
         type=int,
         default=None,
         help="Override TX interval in ms for all RATs (default: per-RAT from config)",
@@ -147,7 +153,7 @@ def parse_args() -> argparse.Namespace:
     skip.add_argument("--skip_trimming", action="store_true")
     skip.add_argument("--skip_matching", action="store_true")
 
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     if not args.train_data and not args.infer_data:
         p.error("provide at least one of --train_data or --infer_data")
@@ -243,8 +249,65 @@ def run_pipeline(
         return False
 
 
-def main() -> None:
-    args = parse_args()
+def _run_infer_selection(
+    infer_data: str,
+    models: list[str],
+    device: str,
+    skip_matching: bool,
+    step: int,
+    total: int,
+    batch_start: float,
+) -> bool:
+    """Run GPS matching (if needed) + single-pass RAT selection on *infer_data* for all *models*."""
+    label = f"SELECT {'+'.join(m.upper() for m in models)} (infer)"
+    progress_banner(
+        step,
+        total,
+        label,
+        ["--data", infer_data, "--models", *models, "--device", device],
+        batch_start,
+    )
+
+    t0 = time.time()
+    orig_cwd = os.getcwd()
+    os.chdir(_PROJECT_DIR)
+    try:
+        required = [
+            "matched_5g.csv",
+            "matched_dsrc.csv",
+            "matched_pc5.csv",
+            "super.csv",
+        ]
+        if not skip_matching and not all(
+            Path(infer_data, f).is_file() for f in required
+        ):
+            from scripts.prepare_data import match_data
+
+            match_data(infer_data)
+
+        from selection.rat_selection import run_selection_directory
+
+        run_selection_directory(infer_data, models, device=device)
+        elapsed = time.time() - t0
+        print(f"\n>> [{step + 1}/{total}] {label} completed in {fmt_duration(elapsed)}")
+        return True
+    except Exception as e:
+        elapsed = time.time() - t0
+        print(
+            f"\n>> [{step + 1}/{total}] {label} FAILED after {fmt_duration(elapsed)}: {e}"
+        )
+        return False
+    finally:
+        os.chdir(orig_cwd)
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    for attr in ("raw_data", "train_data", "infer_data", "npz", "merged_csv"):
+        val = getattr(args, attr, "")
+        if val:
+            setattr(args, attr, str(Path(val).resolve()))
+
     batch_start = time.time()
     batch_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -298,7 +361,7 @@ def main() -> None:
         and not args.merged_csv
         and not (Path(args.infer_data) / "super_merged.csv").is_file()
     )
-    n_select = len(args.models) if needs_infer_selection else 0
+    n_select = 1 if needs_infer_selection else 0
     n_feedback = len(args.models) * len(args.vehicles)
     total_runs = n_train + n_select + n_feedback
     results: list[tuple[str, bool, float]] = []
@@ -361,30 +424,23 @@ def main() -> None:
                 skip_args.append("--skip_matching")
 
     # ── Phase 1.5: Run selection on infer_data (if different from train) ──
-    # Models were trained in Phase 1 on train_data.  Now run selection on
-    # infer_data so that super_merged.csv is generated there for the
-    # feedback loops to consume.
+    # Models were trained in Phase 1 on train_data. Run matching (if needed)
+    # and selection once for all requested models so super_merged.csv and
+    # bestRAT_super.csv are generated cleanly without per-model overwrites.
     if needs_infer_selection:
-        for model in args.models:
-            label = f"SELECT {model.upper()} (infer)"
-            t0 = time.time()
-            argv = [
-                "--data",
-                args.infer_data,
-                "--model",
-                model,
-                "--device",
-                args.device,
-                "--load",
-                "existing",
-                "--skip_trimming",
-                "--skip_matching",
-                "--skip_training",
-                "--skip_feedback",
-            ]
-            ok = run_pipeline(argv, label, step, total_runs, batch_start)
-            results.append((label, ok, time.time() - t0))
-            step += 1
+        label = f"SELECT {'+'.join(m.upper() for m in args.models)} (infer)"
+        t0 = time.time()
+        ok = _run_infer_selection(
+            infer_data=args.infer_data,
+            models=args.models,
+            device=args.device,
+            skip_matching=args.skip_matching,
+            step=step,
+            total=total_runs,
+            batch_start=batch_start,
+        )
+        results.append((label, ok, time.time() - t0))
+        step += 1
 
     # ── Phase 2: Feedback loops for each model × vehicle count ────────────
     # Each run loads the latest non-retrained model (get_latest_model

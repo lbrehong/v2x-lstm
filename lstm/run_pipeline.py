@@ -40,8 +40,7 @@ import argparse
 import json
 from datetime import datetime
 from pathlib import Path
-
-import pandas as pd
+from typing import Optional
 
 # Ensure project root is on sys.path for direct imports
 _PROJECT_DIR = Path(__file__).resolve().parent
@@ -98,6 +97,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--rats",
         nargs="+",
         default=["5g", "pc5", "dsrc"],
+        choices=["5g", "pc5", "dsrc"],
         help="RATs to train (default: 5g pc5 dsrc)",
     )
     model.add_argument(
@@ -149,12 +149,17 @@ def parse_args(argv=None) -> argparse.Namespace:
     )
     fb.add_argument(
         "--correction_exp",
+        "--correction-exp",
+        "--correction_exponent",
+        dest="correction_exp",
         type=float,
         default=config.PDR_CORRECTION_EXPONENT,
         help="PDR correction exponent (default: 1.0)",
     )
     fb.add_argument(
         "--tx-interval",
+        "--tx_interval",
+        dest="tx_interval",
         type=int,
         default=None,
         help="Override TX interval in ms for all RATs (default: per-RAT from config)",
@@ -168,6 +173,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         "--no-pqos",
         action="store_true",
         help="Disable pQoS model inference (opportunistic baseline)",
+    )
+    fb.add_argument(
+        "--output_dir",
+        default="",
+        help="Explicit output directory (default: timestamped output/run_...)",
     )
 
     skip = p.add_argument_group("Skip stages")
@@ -221,7 +231,7 @@ def stage_match(args) -> None:
         print(f"-- All matched CSVs present in {args.data}, skipping matching")
 
 
-def stage_train(args) -> None:
+def stage_train(args, output_dir: Optional[str] = None) -> None:
     """Stage 3: Train models using direct function calls."""
     if args.skip_training:
         print("-- Skipping training (--skip_training)")
@@ -247,10 +257,10 @@ def stage_train(args) -> None:
         FEATURES_COUNT,
         get_tx_interval_ms,
         MODEL_DIR,
-        OUTPUT_DIR,
     )
     from utils import find_files_with_string, ensure_dir_exists
 
+    out_dir = output_dir or config.OUTPUT_DIR
     target_device = resolve_torch_device(args.device)
     print(f"PyTorch training device: {target_device} (requested: {args.device})")
 
@@ -260,7 +270,7 @@ def stage_train(args) -> None:
         set_torch_seed(args.seed)
 
     ensure_dir_exists(MODEL_DIR)
-    ensure_dir_exists(OUTPUT_DIR)
+    ensure_dir_exists(out_dir)
 
     MODEL_TYPE = args.model
     epochs = args.epochs if args.epochs else EPOCHS
@@ -323,7 +333,7 @@ def stage_train(args) -> None:
 
         # Prepare training data
         X_train, y_train, X_new_data, y_new_data = prepare_data(
-            df, df_new, rat, data_npz, OUTPUT_DIR
+            df, df_new, rat, data_npz, out_dir
         )
 
         # Convert targets to dictionary format for multi-output model
@@ -354,12 +364,11 @@ def stage_train(args) -> None:
                 rat,
                 epochs,
                 device=target_device,
+                output_dir=out_dir,
             )
 
             with open(
-                os.path.join(
-                    OUTPUT_DIR, f"{MODEL_TYPE}_{rat}_training_history_pt.json"
-                ),
+                os.path.join(out_dir, f"{MODEL_TYPE}_{rat}_training_history_pt.json"),
                 "w",
             ) as f:
                 json.dump(history, f)
@@ -376,7 +385,7 @@ def stage_train(args) -> None:
                 32,
                 500,
                 0.15,
-                os.path.join(OUTPUT_DIR, f"prediction_log_{MODEL_TYPE}_{rat}.csv"),
+                os.path.join(out_dir, f"prediction_log_{MODEL_TYPE}_{rat}_pt.csv"),
                 rat,
                 MODEL_TYPE,
             )
@@ -394,48 +403,14 @@ def stage_selection(args) -> None:
 
     banner("Stage 4: RAT selection on matched data")
 
-    from selection.rat_selection import (
-        merge_csvs,
-        get_predictions,
-        select_best_rat,
-        opportunistic_best_rat,
-    )
-    from learning.model_torch import load_torch_model, resolve_torch_device
-    from config import RATS, MODELS
-    from utils import get_latest_model
+    from selection.rat_selection import run_selection_directory
+    from config import MODELS
 
-    INPUT = args.data
-    MODEL_TYPE = args.model
-    model_types = MODELS if MODEL_TYPE == "all" else [MODEL_TYPE]
-    target_device = resolve_torch_device(args.device)
-
-    print(
-        f"Processing matched CSVs with model type(s): {model_types} (device: {target_device})"
-    )
-    super_df = merge_csvs(INPUT)
-
-    # Predict directly on super_merged full per-RAT features
-    for mt in model_types:
-        for rat in RATS:
-            model_path = get_latest_model(mt, rat)
-            if model_path is None:
-                print(f"  Warning: no {mt} model found for {rat}, skipping")
-                continue
-            model_f = load_torch_model(model_path, device=target_device)
-            latency, pdr = get_predictions(model_f, rat, super_df)
-            super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
-            super_df[f"pred_pdr_{rat}_{mt}"] = pdr
-            print(f"  {rat}: {mt} predictions done.")
-
-    for mt in model_types:
-        super_df[f"Best_RAT_{mt}"] = super_df.apply(select_best_rat, args=(mt,), axis=1)
-    super_df = opportunistic_best_rat(super_df)
-    out_path = os.path.join(INPUT, "bestRAT_super.csv")
-    super_df.to_csv(out_path, index=False)
-    print(f"Saved RAT selection results to {out_path}")
+    model_types = MODELS if args.model == "all" else [args.model]
+    run_selection_directory(args.data, model_types, device=args.device)
 
 
-def stage_feedback(args, merged_csv: str) -> None:
+def stage_feedback(args, merged_csv: str, output_dir: Optional[str] = None) -> None:
     """Stage 5: Feedback loop."""
     if args.skip_feedback:
         print("-- Skipping feedback loop (--skip_feedback)")
@@ -445,6 +420,8 @@ def stage_feedback(args, merged_csv: str) -> None:
         print("-- Skipping feedback loop: no super_merged CSV found")
         print("   Provide --merged_csv or ensure RAT selection produced one")
         return
+
+    out_dir = output_dir or config.OUTPUT_DIR
 
     if args.num_vehicles > 1:
         banner(f"Stage 5: Multi-vehicle feedback loop ({args.num_vehicles} vehicles)")
@@ -462,6 +439,7 @@ def stage_feedback(args, merged_csv: str) -> None:
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
             device=args.feedback_device,
+            output_dir=out_dir,
         )
     else:
         banner("Stage 5: Feedback loop (single vehicle)")
@@ -478,53 +456,88 @@ def stage_feedback(args, merged_csv: str) -> None:
             enable_dtmc=not args.no_dtmc,
             enable_pqos=not args.no_pqos,
             device=args.feedback_device,
+            output_dir=out_dir,
         )
+
+
+def _resolve_cli_paths(args: argparse.Namespace) -> None:
+    """Resolve relative CLI paths to absolute paths before changing CWD."""
+    for attr in ("raw_data", "data", "new_data", "npz", "merged_csv", "output_dir"):
+        val = getattr(args, attr, "")
+        if val:
+            setattr(args, attr, str(Path(val).resolve()))
+    if args.load not in ("", "none", "existing") and Path(args.load).exists():
+        args.load = str(Path(args.load).resolve())
+
+
+def _create_run_dir(
+    args: argparse.Namespace,
+    base_output_dir: Optional[str] = None,
+    stamp: Optional[str] = None,
+) -> str:
+    """Create a unique output directory for this pipeline run."""
+    if getattr(args, "output_dir", ""):
+        os.makedirs(args.output_dir, exist_ok=True)
+        return args.output_dir
+
+    base = base_output_dir or config.OUTPUT_DIR
+    run_stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_name = f"run_{run_stamp}_{args.model}"
+    if not args.skip_feedback:
+        run_name += f"_{args.num_vehicles}v"
+
+    candidate = os.path.join(base, run_name)
+    suffix = 0
+    while True:
+        target = candidate if suffix == 0 else f"{candidate}_{suffix}"
+        try:
+            os.makedirs(target, exist_ok=False)
+            return target
+        except FileExistsError:
+            suffix += 1
 
 
 def main(argv=None) -> None:
     args = parse_args(argv)
+    _resolve_cli_paths(args)
 
-    # Work from the project root
+    orig_cwd = os.getcwd()
     os.chdir(_PROJECT_DIR)
+    try:
+        run_dir = _create_run_dir(args)
+        run_dir_abs = str(Path(run_dir).resolve())
+        print(f"Run output directory: {run_dir_abs}")
 
-    # Create timestamped run directory under output/
-    run_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_name = f"run_{run_stamp}_{args.model}"
-    if not args.skip_feedback:  # and args.num_vehicles > 1:
-        run_name += f"_{args.num_vehicles}v"
-    run_dir = os.path.join("output", run_name)
-    os.makedirs(run_dir, exist_ok=True)
-    config.OUTPUT_DIR = run_dir
-    print(f"Run output directory: {_PROJECT_DIR / run_dir}")
+        # ── Stage 1: Trim raw logs ────────────────────────────────────────
+        stage_trim(args)
 
-    # ── Stage 1: Trim raw logs ────────────────────────────────────────────
-    stage_trim(args)
+        # ── Stage 2: GPS-match cross-RAT data ─────────────────────────────
+        stage_match(args)
 
-    # ── Stage 2: GPS-match cross-RAT data ─────────────────────────────────
-    stage_match(args)
+        # ── Stage 3: Train models ─────────────────────────────────────────
+        stage_train(args, output_dir=run_dir)
 
-    # ── Stage 3: Train models ─────────────────────────────────────────────
-    stage_train(args)
+        # ── Stage 4: RAT selection + super CSV ────────────────────────────
+        stage_selection(args)
 
-    # ── Stage 4: RAT selection + super CSV ────────────────────────────────
-    stage_selection(args)
+        # Auto-detect merged CSV for feedback loop
+        merged_csv = args.merged_csv
+        if not merged_csv and args.data:
+            candidate = Path(args.data, "super_merged.csv")
+            if candidate.is_file():
+                merged_csv = str(candidate)
 
-    # Auto-detect merged CSV for feedback loop
-    merged_csv = args.merged_csv
-    if not merged_csv and args.data:
-        candidate = Path(args.data, "super_merged.csv")
-        if candidate.is_file():
-            merged_csv = str(candidate)
+        # ── Stage 5: Feedback loop ────────────────────────────────────────
+        stage_feedback(args, merged_csv, output_dir=run_dir)
 
-    # ── Stage 5: Feedback loop ────────────────────────────────────────────
-    stage_feedback(args, merged_csv)
-
-    # ── Done ──────────────────────────────────────────────────────────────
-    banner("Pipeline complete")
-    print(f"Output files are in: {_PROJECT_DIR / run_dir}/")
-    print(f"Models are in:       {_PROJECT_DIR / 'models'}/")
-    if merged_csv:
-        print(f"Merged CSV used:     {merged_csv}")
+        # ── Done ──────────────────────────────────────────────────────────
+        banner("Pipeline complete")
+        print(f"Output files are in: {run_dir_abs}/")
+        print(f"Models are in:       {_PROJECT_DIR / 'models'}/")
+        if merged_csv:
+            print(f"Merged CSV used:     {merged_csv}")
+    finally:
+        os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":

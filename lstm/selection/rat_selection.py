@@ -27,9 +27,9 @@ import scipy.stats as st
 from tabulate import tabulate
 import folium
 
+import config
 from config import (
     MODEL_DIR,
-    OUTPUT_DIR,
     TIMESTEPS,
     TARGET_COLS,
     FEATURE_COLS,
@@ -42,7 +42,11 @@ from config import (
     create_all_scalers,
 )
 from utils import get_latest_model
-from learning.model_torch import load_torch_model, automatic_train_torch
+from learning.model_torch import (
+    load_torch_model,
+    automatic_train_torch,
+    resolve_torch_device,
+)
 from learning.data_preprocessing import preprocess_lstm_input
 from selection.file_integration import process_batch
 
@@ -243,13 +247,9 @@ def add_predictions(df, directory, model_types=None, output_dir=None):
         df: Super-merged DataFrame with tx_latitude/tx_longitude columns.
         directory: Data directory (checked first for final_log files).
         model_types: List of model types to include.
-        output_dir: Pipeline output directory (fallback for final_log files).
-                    Uses config.OUTPUT_DIR if None — note that the module-level
-                    OUTPUT_DIR import is stale when run_pipeline.py overrides it.
+        output_dir: Fallback directory for final_log files (defaults to config.OUTPUT_DIR).
     """
-    import config as _cfg
-
-    fallback_dir = output_dir or _cfg.OUTPUT_DIR
+    fallback_dir = output_dir or config.OUTPUT_DIR
 
     # Round GPS in the super dataframe for robust matching
     GPS_DECIMALS = 6
@@ -455,8 +455,38 @@ def opportunistic_best_rat(df, pdr_threshold=None):
     return df
 
 
-def process_all(input_dir, device="auto"):
+def run_selection_directory(input_dir, model_types, device="auto"):
+    """Merge matched CSVs, run predictions for *model_types*, select best RATs, and save bestRAT_super.csv."""
+    target_device = resolve_torch_device(device)
+    print(
+        f"Processing matched CSVs with model type(s): {model_types} (device: {target_device})"
+    )
+    super_df = merge_csvs(input_dir)
+
+    for mt in model_types:
+        for rat in RATS:
+            model_path = get_latest_model(mt, rat)
+            if model_path is None:
+                print(f"  Warning: no {mt} model found for {rat}, skipping")
+                continue
+            model_f = load_torch_model(model_path, device=target_device)
+            latency, pdr = get_predictions(model_f, rat, super_df)
+            super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
+            super_df[f"pred_pdr_{rat}_{mt}"] = pdr
+            print(f"  {rat}: {mt} predictions done.")
+
+    for mt in model_types:
+        super_df[f"Best_RAT_{mt}"] = super_df.apply(select_best_rat, args=(mt,), axis=1)
+    super_df = opportunistic_best_rat(super_df)
+    out_path = os.path.join(input_dir, "bestRAT_super.csv")
+    super_df.to_csv(out_path, index=False)
+    print(f"Saved RAT selection results to {out_path}")
+    return super_df
+
+
+def process_all(input_dir, device="auto", output_dir=None):
     """Process all RATs and models."""
+    out_dir = output_dir or config.OUTPUT_DIR
     for rat in RATS:
         dfl = pd.read_csv(os.path.join(input_dir, f"matched_{rat}.csv"))
 
@@ -479,7 +509,7 @@ def process_all(input_dir, device="auto"):
                 32,
                 200,
                 0.15,
-                os.path.join(OUTPUT_DIR, f"final_log_{model_type}_{rat}.csv"),
+                os.path.join(out_dir, f"final_log_{model_type}_{rat}.csv"),
                 rat,
                 model_type,
             )
@@ -541,8 +571,9 @@ def process_file(input_csv, model_type, output_csv, input_dir, device="auto"):
     print(f"Processed file saved to {output_path}")
 
 
-def visualize_rat_map(output_csv, map_output="rat_map", output_dir=OUTPUT_DIR):
+def visualize_rat_map(output_csv, map_output="rat_map", output_dir=None):
     """Generate map visualization of RAT selection."""
+    out_dir = output_dir or config.OUTPUT_DIR
     color_map = {"dsrc": "blue", "pc5": "orange", "5g": "green"}
     models_with_opp = MODELS + ["opp"]
     df = pd.read_csv(output_csv)
@@ -565,7 +596,7 @@ def visualize_rat_map(output_csv, map_output="rat_map", output_dir=OUTPUT_DIR):
                 opacity=0.8,
             ).add_to(m)
 
-        m.save(os.path.join(output_dir, f"{map_output}_{model_type}.html"))
+        m.save(os.path.join(out_dir, f"{map_output}_{model_type}.html"))
         print(f"Map saved to {map_output}_{model_type}.html")
 
 
@@ -579,8 +610,9 @@ def get_pdr(df, scheme_column):
     return pd.to_numeric(get_metric(df, scheme_column, "pdr"), errors="coerce") * 100
 
 
-def make_histogram_latency(input_csv, output_dir=OUTPUT_DIR):
+def make_histogram_latency(input_csv, output_dir=None):
     """Generate latency histogram."""
+    out_dir = output_dir or config.OUTPUT_DIR
     df = pd.read_csv(input_csv)
 
     bins = [0, 10, 20, 50, float("inf")]
@@ -610,12 +642,13 @@ def make_histogram_latency(input_csv, output_dir=OUTPUT_DIR):
     plt.legend(title="Selection Scheme")
     plt.grid(axis="y", linestyle="--", alpha=0.7)
 
-    plt.savefig(os.path.join(output_dir, "latency_histogram.png"))
+    plt.savefig(os.path.join(out_dir, "latency_histogram.png"))
     plt.show()
 
 
-def make_histogram_pdr(input_csv, output_dir=OUTPUT_DIR):
+def make_histogram_pdr(input_csv, output_dir=None):
     """Generate PDR histogram."""
+    out_dir = output_dir or config.OUTPUT_DIR
     df = pd.read_csv(input_csv)
 
     bins = [0.0, 95.0, 99.0, 99.9, 100.0]
@@ -666,7 +699,7 @@ def make_histogram_pdr(input_csv, output_dir=OUTPUT_DIR):
     plt.legend(title="Model Type", fontsize=22, title_fontsize=24)
     plt.grid(axis="y", linestyle="--", alpha=0.7)
 
-    plt.savefig(os.path.join(output_dir, "pdr_histogram.png"))
+    plt.savefig(os.path.join(out_dir, "pdr_histogram.png"))
     plt.show()
 
 
@@ -694,8 +727,9 @@ def get_metric(df, scheme_column, metric):
     )
 
 
-def make_table(input_csv, output_dir=OUTPUT_DIR):
+def make_table(input_csv, output_dir=None):
     """Generate summary statistics table."""
+    out_dir = output_dir or config.OUTPUT_DIR
     df = pd.read_csv(input_csv)
 
     summary_data = {}
@@ -763,19 +797,19 @@ def make_table(input_csv, output_dir=OUTPUT_DIR):
     )
 
     print(tabulate(summary_df, headers="keys", tablefmt="pretty"))
-    summary_df.to_csv(os.path.join(output_dir, "best_perf_table.csv"), index=False)
+    summary_df.to_csv(os.path.join(out_dir, "best_perf_table.csv"), index=False)
 
 
-def make_rmse_table(input_csv=OUTPUT_DIR, output_dir=OUTPUT_DIR):
+def make_rmse_table(input_csv=None, output_dir=None):
     """Generate RMSE summary table."""
+    in_dir = input_csv or config.OUTPUT_DIR
+    out_dir = output_dir or config.OUTPUT_DIR
     rmse_summary = {}
 
     for model_type in MODELS:
         scheme_data = []
         for rat in RATS:
-            df = pd.read_csv(
-                os.path.join(input_csv, f"final_log_{model_type}_{rat}.csv")
-            )
+            df = pd.read_csv(os.path.join(in_dir, f"final_log_{model_type}_{rat}.csv"))
             # MAE: mean of absolute errors
             latency_mae, ci_latency_mae = mean_ci(df["mae_latency"])
             pdr_mae, ci_pdr_mae = mean_ci(df["mae_pdr"])
@@ -795,11 +829,13 @@ def make_rmse_table(input_csv=OUTPUT_DIR, output_dir=OUTPUT_DIR):
     rmse_summary_df = pd.DataFrame(rmse_summary, index=["DSRC", "PC5", "5G"])
     rmse_summary_df.columns = ["LSTM", "GRU", "RNN"]
     rmse_summary_df.index.name = "RAT"
-    rmse_summary_df.to_csv(os.path.join(output_dir, "best_rmse_table.csv"))
+    rmse_summary_df.to_csv(os.path.join(out_dir, "best_rmse_table.csv"))
 
 
-def make_rmse_plot(input_csv=OUTPUT_DIR, output_dir=OUTPUT_DIR):
+def make_rmse_plot(input_csv=None, output_dir=None):
     """Generate RMSE plots."""
+    in_dir = input_csv or config.OUTPUT_DIR
+    out_dir = output_dir or config.OUTPUT_DIR
     window_size = 250
     titles = ["LSTM", "GRU", "SimpleRNN"]
     colors = {"dsrc": "blue", "pc5": "orange", "5g": "green"}
@@ -810,9 +846,7 @@ def make_rmse_plot(input_csv=OUTPUT_DIR, output_dir=OUTPUT_DIR):
         ax_lat = axes[0, i]
         ax_pdr = axes[1, i]
         for rat in RATS:
-            df = pd.read_csv(
-                os.path.join(input_csv, f"final_log_{model_type}_{rat}.csv")
-            )
+            df = pd.read_csv(os.path.join(in_dir, f"final_log_{model_type}_{rat}.csv"))
 
             latency_mae_ma = (
                 df["mae_latency"].rolling(window=window_size, min_periods=1).mean()
@@ -848,7 +882,7 @@ def make_rmse_plot(input_csv=OUTPUT_DIR, output_dir=OUTPUT_DIR):
 
     plt.tight_layout()
     plt.suptitle("Latency & PDR MAE Moving Averages per Scheme", fontsize=14, y=1.05)
-    plt.savefig(os.path.join(output_dir, "rmse_pred_plot.png"))
+    plt.savefig(os.path.join(out_dir, "rmse_pred_plot.png"))
     plt.show()
 
 
@@ -884,30 +918,7 @@ if __name__ == "__main__":
         if os.path.isdir(INPUT):
             # Directory mode: process matched_*.csv files
             model_types = MODELS if MODEL_TYPE == "all" else [MODEL_TYPE]
-
-            print(f"Processing matched CSVs with model type(s): {model_types}")
-            super_df = merge_csvs(INPUT)
-
-            for mt in model_types:
-                for rat in RATS:
-                    model_path = get_latest_model(mt, rat)
-                    if model_path is None:
-                        print(f"  Warning: no {mt} model found for {rat}, skipping")
-                        continue
-                    model_f = load_torch_model(model_path, device=args.device)
-                    latency, pdr = get_predictions(model_f, rat, super_df)
-                    super_df[f"pred_latency_ms_{rat}_{mt}"] = latency
-                    super_df[f"pred_pdr_{rat}_{mt}"] = pdr
-                    print(f"  {rat}: {mt} predictions done.")
-
-            for mt in model_types:
-                super_df[f"Best_RAT_{mt}"] = super_df.apply(
-                    select_best_rat, args=(mt,), axis=1
-                )
-            super_df = opportunistic_best_rat(super_df)
-            out_path = os.path.join(INPUT, "bestRAT_super.csv")
-            super_df.to_csv(out_path, index=False)
-            print(f"Saved RAT selection results to {out_path}")
+            run_selection_directory(INPUT, model_types, device=args.device)
         else:
             # Single CSV file mode
             process_file(
@@ -919,7 +930,7 @@ if __name__ == "__main__":
             )
 
     elif MODE == "view":
-        visualize_rat_map(INPUT, output_dir=os.path.dirname(INPUT) or OUTPUT_DIR)
+        visualize_rat_map(INPUT, output_dir=os.path.dirname(INPUT) or config.OUTPUT_DIR)
 
     elif MODE == "data":
         make_histogram_latency(INPUT)
@@ -950,12 +961,14 @@ if __name__ == "__main__":
                 fill_opacity=0.7,
             ).add_to(m)
 
-        m.save(os.path.join(OUTPUT_DIR, "gps_map_pc5_01.html"))
+        m.save(os.path.join(config.OUTPUT_DIR, "gps_map_pc5_01.html"))
 
     elif MODE == "api_batch":
         # Queue simulator integration mode
         # Outputs rat_decisions.csv with predictions for all RATs
-        output_path = args.output or os.path.join(OUTPUT_DIR, "rat_decisions.csv")
+        output_path = args.output or os.path.join(
+            config.OUTPUT_DIR, "rat_decisions.csv"
+        )
         model_type = MODEL_TYPE or "lstm"
         print(
             f"Processing {INPUT} with {model_type} model for queue simulator integration"
