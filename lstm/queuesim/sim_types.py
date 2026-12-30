@@ -4,10 +4,9 @@ Data types for the queue simulation.
 Provides TransmissionRecord (per-packet outcome) and SimulationMetrics
 (aggregated statistics) used throughout the queue simulator.
 """
+
 from dataclasses import dataclass, field
 from typing import List, Dict
-
-import numpy as np
 
 from api_types import RATType
 
@@ -15,6 +14,7 @@ from api_types import RATType
 @dataclass
 class TransmissionRecord:
     """Record of a single transmission attempt."""
+
     timestamp: float
     rat: RATType
     packet_size: int
@@ -29,6 +29,7 @@ class TransmissionRecord:
 @dataclass
 class SimulationMetrics:
     """Aggregated simulation metrics."""
+
     total_packets: int = 0
     successful_packets: int = 0
     failed_packets: int = 0
@@ -101,12 +102,32 @@ class SimulationMetrics:
             "dtmc_decreases": self.dtmc_decreases,
             "mean_tx_time_ms": self.mean_tx_time_ms,
             "capacity_limited_count": self.capacity_limited_count,
-            **{f"rat_{rat.value}_count": count for rat, count in self.rat_usage.items()},
-            **{f"max_queue_depth_{rat.value}": depth for rat, depth in self.per_rat_max_queue_depth.items()},
-            **{f"mean_queue_depth_{rat.value}": depth for rat, depth in self.per_rat_mean_queue_depth.items()},
-            **{f"dropped_packets_{rat.value}": count for rat, count in self.per_rat_dropped_packets.items()},
+            **{
+                f"rat_{rat.value}_count": count for rat, count in self.rat_usage.items()
+            },
+            **{
+                f"max_queue_depth_{rat.value}": depth
+                for rat, depth in self.per_rat_max_queue_depth.items()
+            },
+            **{
+                f"mean_queue_depth_{rat.value}": depth
+                for rat, depth in self.per_rat_mean_queue_depth.items()
+            },
+            **{
+                f"dropped_packets_{rat.value}": count
+                for rat, count in self.per_rat_dropped_packets.items()
+            },
             **{f"pdr_{rat.value}": val for rat, val in self.per_rat_pdr.items()},
-            **{f"mean_latency_ms_{rat.value}": val for rat, val in self.per_rat_mean_latency_ms.items()},
-            **{f"max_latency_ms_{rat.value}": val for rat, val in self.per_rat_max_latency_ms.items()},
-            **{f"throughput_bps_{rat.value}": val for rat, val in self.per_rat_throughput_bps.items()},
+            **{
+                f"mean_latency_ms_{rat.value}": val
+                for rat, val in self.per_rat_mean_latency_ms.items()
+            },
+            **{
+                f"max_latency_ms_{rat.value}": val
+                for rat, val in self.per_rat_max_latency_ms.items()
+            },
+            **{
+                f"throughput_bps_{rat.value}": val
+                for rat, val in self.per_rat_throughput_bps.items()
+            },
         }

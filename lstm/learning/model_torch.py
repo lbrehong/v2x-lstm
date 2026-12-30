@@ -126,8 +126,13 @@ class RATPredictor(nn.Module):
 
         device = next(self.parameters()).device
         self.eval()
-        lat_parts, pdr_parts = [], []
         with torch.no_grad():
+            if len(X_arr) <= batch_size:
+                xb = torch.from_numpy(X_arr).to(device)
+                pred_lat, pred_pdr = self(xb)
+                return [pred_lat.cpu().numpy(), pred_pdr.cpu().numpy()]
+
+            lat_parts, pdr_parts = [], []
             for start in range(0, len(X_arr), batch_size):
                 xb = torch.from_numpy(X_arr[start : start + batch_size]).to(device)
                 pred_lat, pred_pdr = self(xb)
@@ -144,6 +149,14 @@ def evaluate_torch(model, X, y_dict, batch_size=32):
     """
     device = next(model.parameters()).device
     X_arr = np.asarray(X, dtype=np.float32)
+    if len(X_arr) == 0:
+        return {
+            "loss": 0.0,
+            "latency_ms_loss": 0.0,
+            "pdr_loss": 0.0,
+            "latency_ms_rmse": 0.0,
+            "pdr_rmse": 0.0,
+        }
     y_lat = np.asarray(y_dict["latency_ms"], dtype=np.float32).reshape(-1, 1)
     y_pdr = np.asarray(y_dict["pdr"], dtype=np.float32).reshape(-1, 1)
 
@@ -325,61 +338,26 @@ def fit_torch(
     verbose=1,
     clip_grad_norm=None,
 ):
-    """
-    Fonction d'entraînement PyTorch qui reproduit le comportement de
-    keras.Model.fit().
+    """Train a dual-output RATPredictor with Keras-compatible split and shuffle semantics.
 
-    Elle reproduit exactement le comportement de `validation_split` de Keras :
-    la dernière fraction `validation_split` des tableaux (dans leur ordre
-    d'origine, avant tout mélange) est réservée à la validation. Les données
-    restantes, utilisées pour l'entraînement, sont mélangées à chaque epoch
-    (comportement par défaut de Keras avec `shuffle=True`).
+    Holds out the trailing ``validation_split`` fraction without shuffling, reshuffles
+    the remaining training data every epoch, optimizes ``1.0 * MSE(latency) + 1.5 * MSE(pdr)``,
+    and returns a history dict matching Keras metric keys (``loss``, ``latency_ms_loss``,
+    ``pdr_loss``, ``latency_ms_rmse``, ``pdr_rmse``, and ``val_*`` equivalents).
 
-    Paramètres :
-        model :
-            Modèle RATPredictor possédant un attribut `.optimizer`
-            (voir `build_model_torch`).
+    Args:
+        model: ``RATPredictor`` instance with an attached ``.optimizer``.
+        X_train: Input sequences of shape ``(N, timesteps, features)``.
+        y_train_dict: Target dict ``{'latency_ms': (N,), 'pdr': (N,)}``.
+        epochs: Maximum training epochs.
+        batch_size: Mini-batch size.
+        validation_split: Trailing fraction reserved for validation (default: 0.0).
+        callbacks: Optional list of callbacks (e.g. ``EarlyStopping``, ``TorchMetricsLogger``).
+        verbose: If truthy, print per-epoch metrics.
+        clip_grad_norm: Optional max L2 norm for gradient clipping.
 
-        X_train :
-            Séquences d'entrée de forme `(N, timesteps, features)`.
-
-        y_train_dict :
-            Dictionnaire contenant les valeurs cibles :
-            `{'latency_ms': (N,), 'pdr': (N,)}`.
-
-        epochs :
-            Nombre maximal d'epochs d'entraînement.
-
-        batch_size :
-            Taille des batches utilisés pendant l'entraînement.
-
-        validation_split :
-            Fraction des données réservée à la validation (prélevée à la fin
-            des tableaux).
-
-        callbacks :
-            Liste d'objets implémentant les méthodes `on_train_begin`,
-            `on_epoch_begin`, `on_epoch_end(epoch, logs)` et `on_train_end`,
-            ainsi que, éventuellement, `set_model`.
-
-        verbose :
-            Si la valeur est vraie, affiche les métriques de chaque epoch.
-
-    Retour :
-        Un dictionnaire `history` contenant les listes des métriques calculées
-        à chaque epoch, avec les mêmes clés que `history.history` de Keras
-        (`loss`, `latency_ms_loss`, `pdr_loss`, `latency_ms_rmse`,
-        `pdr_rmse` ainsi que leurs équivalents `val_*`).
-
-    Cette fonction réalise les étapes suivantes :
-        1. Sépare les données en ensembles d'entraînement et de validation.
-        2. Mélange les données d'entraînement au début de chaque epoch.
-        3. Entraîne le modèle batch par batch.
-        4. Calcule les fonctions de perte (loss) et les métriques RMSE.
-        5. Évalue le modèle sur les données de validation.
-        6. Gère les callbacks, notamment `EarlyStopping`.
-        7. Enregistre l'historique des métriques pour chaque epoch.
-
+    Returns:
+        Dictionary mapping metric names to per-epoch lists of float values.
     """
     callbacks = callbacks or []
     device = next(model.parameters()).device
@@ -422,8 +400,6 @@ def fit_torch(
             cb.on_epoch_begin(epoch)
 
         perm = np.random.permutation(n_samples)
-        # pour le shuflle qui le comportement par défaut de keras
-        #  permutation aléatoire complète des indices du train set, recalculée à chaque epoch
         perm_t = torch.from_numpy(perm).to(device=device, dtype=torch.long)
         model.train()
         loss_sum = torch.zeros((), device=device)
@@ -678,7 +654,7 @@ def automatic_train_torch(
     rat="dsrc",
     model_type="lstm",
 ):
-    """Automatic incremental training with prediction logging (mirrors automatic_train)."""
+    """Automatic incremental training with chunked prediction logging."""
     import os
     import time
     from config import MODEL_DIR, create_gps_scaler, create_latency_scaler
@@ -687,71 +663,47 @@ def automatic_train_torch(
     latency_scaler = create_latency_scaler(rat)
     device = next(model.parameters()).device
 
+    validation_split = int(validation * len(X_new_data))
+    X_stream = X_new_data[validation_split:]
+    y_stream = y_new_data[validation_split:]
+
     with open(log_file, "w") as f:
         f.write(
             "latitude,longitude,pred_latency,actual_latency,mae_latency,rmse_latency,"
             "pred_pdr,actual_pdr,mae_pdr,rmse_pdr\n"
         )
 
-    x_new, y_new = [], []
-    log_entries = []
+        for start in range(0, len(X_stream), N):
+            end = min(start + N, len(X_stream))
+            x_chunk = X_stream[start:end]
+            y_chunk = y_stream[start:end]
 
-    validation_split = int(validation * len(X_new_data))
-    X_val, y_val = X_new_data[:validation_split], y_new_data[:validation_split]
-    X_new_data, y_new_data = (
-        X_new_data[validation_split:],
-        y_new_data[validation_split:],
-    )
-
-    for i in range(len(X_new_data)):
-        x_new.append(X_new_data[i])
-        y_new.append(y_new_data[i])
-
-        if len(x_new) >= N:
-            log_entries.extend(
-                _process_batch_torch(model, x_new, y_new, gps_scaler, latency_scaler)
+            entries = _process_batch_torch(
+                model, x_chunk, y_chunk, gps_scaler, latency_scaler
             )
+            f.write("\n".join(entries) + "\n")
 
-            y_new_dict = {
-                "latency_ms": np.array(y_new)[:, 0],
-                "pdr": np.array(y_new)[:, 1],
-            }
+            # Retrain on full chunks only (matches original len(x_new) >= N behavior)
+            if len(x_chunk) >= N:
+                y_chunk_arr = np.asarray(y_chunk)
+                y_chunk_dict = {
+                    "latency_ms": y_chunk_arr[:, 0],
+                    "pdr": y_chunk_arr[:, 1],
+                }
+                generator = TorchDataStreamGenerator(x_chunk, y_chunk_dict, batch_size)
+                model.train()
+                for b in range(len(generator)):
+                    batch_x, batch_y = generator[b]
+                    _run_batch(
+                        model,
+                        batch_x,
+                        batch_y["latency_ms"],
+                        batch_y["pdr"],
+                        device,
+                        train=True,
+                    )
 
-            generator = TorchDataStreamGenerator(x_new, y_new_dict, batch_size)
-            early_stopping = EarlyStopping(monitor="loss", patience=2)
-            early_stopping.set_model(model)
-            early_stopping.on_train_begin()
-            model.train()
-            batch_losses = []
-            for b in range(len(generator)):
-                batch_x, batch_y = generator[b]
-                loss = _run_batch(
-                    model,
-                    batch_x,
-                    batch_y["latency_ms"],
-                    batch_y["pdr"],
-                    device,
-                    train=True,
-                )
-                batch_losses.append(loss)
-            early_stopping.on_epoch_end(0, {"loss": float(np.mean(batch_losses))})
-            early_stopping.on_train_end()
-
-            x_new, y_new = [], []
-
-            with open(log_file, "a") as f:
-                for entry in log_entries:
-                    f.write(entry + "\n")
-            log_entries = []
-
-    if len(x_new) > 0:
-        log_entries.extend(
-            _process_batch_torch(model, x_new, y_new, gps_scaler, latency_scaler)
-        )
-        with open(log_file, "a") as f:
-            for entry in log_entries:
-                f.write(entry + "\n")
-
+    os.makedirs(MODEL_DIR, exist_ok=True)
     save_path = os.path.join(
         MODEL_DIR, f"retrained_{model_type}_{rat}_{int(time.time())}.pt"
     )

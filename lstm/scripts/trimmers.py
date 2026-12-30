@@ -13,14 +13,15 @@ The output files are standardized CSVs ready for the prediction pipeline.
 Usage:
     python -m scripts.trimmers --folder /path/to/raw_logs
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import re
 import argparse
 
-import pandas as pd
 from sklearn.linear_model import LinearRegression
 import numpy as np
 
@@ -112,15 +113,15 @@ def auto_detect_calibration(file_path):
     """
     all_latencies = []
     all_seq_nums = []
-    with open(file_path, 'r') as f:
-        header = f.readline().strip().split(',')
+    with open(file_path, "r") as f:
+        header = f.readline().strip().split(",")
         col_idx = {name.strip(): i for i, name in enumerate(header)}
         ci_lat = col_idx["latency_ms"]
         ci_seq = col_idx["tx_seq_num"]
         for line in f:
             if not line[0].isdigit():
                 continue
-            parts = line.strip().split(',')
+            parts = line.strip().split(",")
             try:
                 latency = float(parts[ci_lat].strip())
             except (ValueError, IndexError):
@@ -157,18 +158,24 @@ def auto_detect_calibration(file_path):
     if not latencies:
         raise ValueError(f"No inlier latencies found in {file_path}")
 
-    print(f"  Outlier filter: kept {len(latencies)}/{len(arr)} for drift calc "
-          f"(removed {n_outliers} IQR outliers + {n_pos_outliers} positive, "
-          f"IQR bounds [{lower_bound:.4f}, {upper_bound:.4f}])")
+    print(
+        f"  Outlier filter: kept {len(latencies)}/{len(arr)} for drift calc "
+        f"(removed {n_outliers} IQR outliers + {n_pos_outliers} positive, "
+        f"IQR bounds [{lower_bound:.4f}, {upper_bound:.4f}])"
+    )
 
     coefficient = calculate_coefficient(latencies, tx_seq_nums)
-    compensated = [compensate_drift(lat, seq, coefficient)
-                   for lat, seq in zip(latencies, tx_seq_nums)]
+    compensated = [
+        compensate_drift(lat, seq, coefficient)
+        for lat, seq in zip(latencies, tx_seq_nums)
+    ]
 
     xmin = float(np.percentile(compensated, 1))
     xmax = float(np.percentile(compensated, 99))
 
-    print(f"  Auto-detected calibration: th={upper_bound:.4f}, xmin={xmin:.4f}, xmax={xmax:.4f}, coeff={coefficient:.10f}")
+    print(
+        f"  Auto-detected calibration: th={upper_bound:.4f}, xmin={xmin:.4f}, xmax={xmax:.4f}, coeff={coefficient:.10f}"
+    )
     return upper_bound, xmin, xmax, coefficient
 
 
@@ -209,8 +216,8 @@ def trim_sa(file_list, output_file, path, th=None, xmin=None, xmax=None):
     saved_rsrp = 0
 
     # Parse header to get column indices (column order varies across datasets)
-    with open(input_file, 'r') as infile:
-        header = infile.readline().strip().split(',')
+    with open(input_file, "r") as infile:
+        header = infile.readline().strip().split(",")
     col_idx = {name.strip(): i for i, name in enumerate(header)}
     ci_lat = col_idx["latency_ms"]
     ci_seq = col_idx["tx_seq_num"]
@@ -221,15 +228,17 @@ def trim_sa(file_list, output_file, path, th=None, xmin=None, xmax=None):
     ci_rsrp = col_idx["rsrp"]
 
     # Single pass: apply drift compensation and write output
-    with open(input_file, 'r') as infile, open(output_file, 'w') as outfile:
-        outfile.write("tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,latency_ms,sinr,rsrp\n")
+    with open(input_file, "r") as infile, open(output_file, "w") as outfile:
+        outfile.write(
+            "tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,latency_ms,sinr,rsrp\n"
+        )
         next(infile)  # skip header
 
         for line in infile:
             if not line[0].isdigit():
                 continue
 
-            parts = line.strip().split(',')
+            parts = line.strip().split(",")
             try:
                 latency_raw = float(parts[ci_lat].strip())
             except (ValueError, IndexError):
@@ -261,16 +270,18 @@ def trim_sa(file_list, output_file, path, th=None, xmin=None, xmax=None):
                 rsrp = saved_rsrp
             else:
                 try:
-                    sinr = str(abs(int(sinr_raw)) / 10.0)   # Modem x10 int units → dB
+                    sinr = str(abs(int(sinr_raw)) / 10.0)  # Modem x10 int units → dB
                 except ValueError:
-                    sinr = str(abs(float(sinr_raw)))         # Already dB (float)
+                    sinr = str(abs(float(sinr_raw)))  # Already dB (float)
                 rsrp = parts[ci_rsrp].strip()
                 saved_sinr = sinr
                 saved_rsrp = rsrp
 
             sa_data[int(float(timestamp)) // 1000] = (latitude, longitude)
 
-            outfile.write(f"{tx_seq_num},{timestamp},{latitude},{longitude},{latency},{sinr},{rsrp}\n")
+            outfile.write(
+                f"{tx_seq_num},{timestamp},{latitude},{longitude},{latency},{sinr},{rsrp}\n"
+            )
             out += 1
 
     if skipped_outliers:
@@ -297,12 +308,12 @@ def trim_pc5(input_file, output_file):
     out = 0
     pc5_data = {}
 
-    with open(input_file, 'r') as infile, open(output_file, 'w') as outfile:
+    with open(input_file, "r") as infile, open(output_file, "w") as outfile:
         for line in infile:
             if not line[0].isdigit():
                 continue
 
-            parts = line.strip().split(',')
+            parts = line.strip().split(",")
 
             if len(parts) < 21:
                 continue
@@ -318,7 +329,9 @@ def trim_pc5(input_file, output_file):
 
             pc5_data[int(float(tx_timestamp)) // 1000] = (tx_latitude, tx_longitude)
 
-            outfile.write(f"{tx_seq_num},{tx_timestamp},{tx_latitude},{tx_longitude},{latency}\n")
+            outfile.write(
+                f"{tx_seq_num},{tx_timestamp},{tx_latitude},{tx_longitude},{latency}\n"
+            )
             out += 1
 
     return out, pc5_data
@@ -342,9 +355,9 @@ def trim_dsrc(input_file, output_file, pc5_data, sa_data):
     """
     out = 0
 
-    with open(input_file, 'r') as infile, open(output_file, 'w') as outfile:
+    with open(input_file, "r") as infile, open(output_file, "w") as outfile:
         for line in infile:
-            parts = re.split(r'\s+', line.strip())
+            parts = re.split(r"\s+", line.strip())
             if len(parts) < 16 or len(parts) > 17:
                 continue
 
@@ -375,7 +388,9 @@ def trim_dsrc(input_file, output_file, pc5_data, sa_data):
             else:
                 latitude, longitude = pc5_data.get(ts, ("", ""))
 
-            outfile.write(f"{tx_seq_num},{timestamp},{latitude},{longitude},{power_ant1},{power_ant2},{latency}\n")
+            outfile.write(
+                f"{tx_seq_num},{timestamp},{latitude},{longitude},{power_ant1},{power_ant2},{latency}\n"
+            )
             out += 1
 
     return out
@@ -391,11 +406,11 @@ def get_first_timestamp(file):
     Returns:
         First timestamp as float, or infinity if not found
     """
-    with open(file, 'r') as f:
+    with open(file, "r") as f:
         for line in f:
             if line[0].isdigit():
-                return float(line.split(',')[1])
-    return float('inf')
+                return float(line.split(",")[1])
+    return float("inf")
 
 
 def append_files(output_file, files):
@@ -406,37 +421,51 @@ def append_files(output_file, files):
         output_file: Path for combined output file
         files: List of trimmed file paths to concatenate
     """
-    with open(output_file, 'w') as outfile:
+    with open(output_file, "w") as outfile:
         if "dsrc" in output_file:
-            outfile.write("tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,rsrp_1,rsrp_2,latency_ms\n")
+            outfile.write(
+                "tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,rsrp_1,rsrp_2,latency_ms\n"
+            )
         elif "pc5" in output_file:
-            outfile.write("tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,latency_ms\n")
+            outfile.write(
+                "tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,latency_ms\n"
+            )
         for file in files:
-            with open(file, 'r') as infile:
+            with open(file, "r") as infile:
                 for line in infile:
                     outfile.write(line)
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Trim and combine V2X data")
-    parser.add_argument('--folder', type=str, required=True, help="Path to the folder containing the log files")
-    parser.add_argument('--th', type=float, default=None, help="Drift threshold (auto-detect if omitted)")
-    parser.add_argument('--xmin', type=float, default=None, help="Min scaling range (auto-detect if omitted)")
-    parser.add_argument('--xmax', type=float, default=None, help="Max scaling range (auto-detect if omitted)")
-    args = parser.parse_args()
-
-    PATH = args.folder
+def trim_folder(raw_dir, out_dir=None, th=None, xmin=None, xmax=None):
+    """Trim all raw 5G, PC5, and DSRC log files in *raw_dir* into standardized CSVs."""
+    out_dir = out_dir or raw_dir
+    if out_dir != raw_dir:
+        os.makedirs(out_dir, exist_ok=True)
+        print(f"Raw logs:       {raw_dir}")
+        print(f"Trimmed output: {out_dir}")
 
     # Raw logs are not CSVs; exclude pipeline outputs that may be in the same dir
-    files_dsrc = [f for f in find_files_with_string(PATH, "dsrc") if not f.endswith(".csv")]
-    files_pc5 = [f for f in find_files_with_string(PATH, "pc5") if not f.endswith(".csv")]
-    files_5g = [f for f in find_files_with_string(PATH, "5g") if not f.endswith(".csv")]
-    print("Matching DSRC files: ", files_dsrc)
-    print("Matching PC5 files: ", files_pc5)
-    print("Matching 5G files: ", files_5g)
+    files_dsrc = sorted(
+        f for f in find_files_with_string(raw_dir, "dsrc") if not f.endswith(".csv")
+    )
+    files_pc5 = sorted(
+        f for f in find_files_with_string(raw_dir, "pc5") if not f.endswith(".csv")
+    )
+    files_5g = sorted(
+        f for f in find_files_with_string(raw_dir, "5g") if not f.endswith(".csv")
+    )
+    print("Matching DSRC files:", files_dsrc)
+    print("Matching PC5 files:", files_pc5)
+    print("Matching 5G files:", files_5g)
 
-    sa_data = trim_sa(files_5g, os.path.join(PATH, "trim_5g.csv"), PATH,
-                      th=args.th, xmin=args.xmin, xmax=args.xmax)
+    sa_data = trim_sa(
+        files_5g,
+        os.path.join(out_dir, "trim_5g.csv"),
+        raw_dir,
+        th=th,
+        xmin=xmin,
+        xmax=xmax,
+    )
 
     combined_out_pc5 = 0
     combined_out_dsrc = 0
@@ -444,36 +473,67 @@ if __name__ == "__main__":
     trimmed_files_dsrc = []
 
     for i, file in enumerate(files_pc5):
-        output_file_pc5 = f"trim_pc5_{i}.csv"
-        output_file_dsrc = f"trim_dsrc_{i}.csv"
-        print("Trimming PC5 file ", file)
-        out_pc5, pc5_data = trim_pc5(os.path.join(PATH, file), os.path.join(PATH, output_file_pc5))
-        print(f"Generated {out_pc5} lines for PC5")
+        output_file_pc5 = os.path.join(out_dir, f"trim_pc5_{i}.csv")
+        output_file_dsrc = os.path.join(out_dir, f"trim_dsrc_{i}.csv")
+        print(f"Trimming PC5 file {file}")
+        out_pc5, pc5_data = trim_pc5(os.path.join(raw_dir, file), output_file_pc5)
+        print(f"  Generated {out_pc5} lines for PC5")
         combined_out_pc5 += out_pc5
+        trimmed_files_pc5.append(output_file_pc5)
 
         rsu_id = file.split("_")[2]
-        try:
-            log_dsrc = [f for f in files_dsrc if rsu_id in f][0]
-        except IndexError:
-            print("No matching DSRC file found for ", file)
-            trimmed_files_pc5.append(os.path.join(PATH, output_file_pc5))
+        matching_dsrc = [f for f in files_dsrc if rsu_id in f]
+        if not matching_dsrc:
+            print(f"  No matching DSRC file found for {file}")
             continue
 
-        print("Trimming DSRC file ", log_dsrc)
-        out_dsrc = trim_dsrc(os.path.join(PATH, log_dsrc), os.path.join(PATH, output_file_dsrc), pc5_data, sa_data)
-        print(f"Generated {out_dsrc} lines for DSRC")
+        log_dsrc = matching_dsrc[0]
+        print(f"Trimming DSRC file {log_dsrc}")
+        out_dsrc = trim_dsrc(
+            os.path.join(raw_dir, log_dsrc), output_file_dsrc, pc5_data, sa_data
+        )
+        print(f"  Generated {out_dsrc} lines for DSRC")
         combined_out_dsrc += out_dsrc
-        trimmed_files_pc5.append(os.path.join(PATH, output_file_pc5))
-        trimmed_files_dsrc.append(os.path.join(PATH, output_file_dsrc))
+        trimmed_files_dsrc.append(output_file_dsrc)
 
     trimmed_files_pc5.sort(key=get_first_timestamp)
-    append_files(os.path.join(PATH, "trim_pc5.csv"), trimmed_files_pc5)
-    print(f"Combined trimmed PC5 files into trim_pc5.csv. Total lines: {combined_out_pc5}")
+    append_files(os.path.join(out_dir, "trim_pc5.csv"), trimmed_files_pc5)
+    print(f"Combined trimmed PC5 files into trim_pc5.csv ({combined_out_pc5} lines)")
 
     trimmed_files_dsrc.sort(key=get_first_timestamp)
-    append_files(os.path.join(PATH, "trim_dsrc.csv"), trimmed_files_dsrc)
-    print(f"Combined trimmed DSRC files into trim_dsrc.csv. Total lines: {combined_out_dsrc}")
+    append_files(os.path.join(out_dir, "trim_dsrc.csv"), trimmed_files_dsrc)
+    print(f"Combined trimmed DSRC files into trim_dsrc.csv ({combined_out_dsrc} lines)")
 
-    # Clean up intermediate per-RSU trimmed files
     for f in trimmed_files_pc5 + trimmed_files_dsrc:
         os.remove(f)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Trim and combine V2X data")
+    parser.add_argument(
+        "--folder",
+        type=str,
+        required=True,
+        help="Path to the folder containing the log files",
+    )
+    parser.add_argument(
+        "--th",
+        type=float,
+        default=None,
+        help="Drift threshold (auto-detect if omitted)",
+    )
+    parser.add_argument(
+        "--xmin",
+        type=float,
+        default=None,
+        help="Min scaling range (auto-detect if omitted)",
+    )
+    parser.add_argument(
+        "--xmax",
+        type=float,
+        default=None,
+        help="Max scaling range (auto-detect if omitted)",
+    )
+    args = parser.parse_args()
+
+    trim_folder(args.folder, th=args.th, xmin=args.xmin, xmax=args.xmax)

@@ -8,8 +8,9 @@ cooperative control architecture:
 - RAT Selection (This Project): Decides WHICH network to use (strategic layer)
 - Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
+
 from dataclasses import dataclass, field
-from typing import Optional, Dict, Tuple, Any
+from typing import Optional, Dict, Tuple
 from enum import Enum
 
 
@@ -24,6 +25,7 @@ def _parse_bool(value) -> bool:
 
 class RATType(Enum):
     """Radio Access Technology types supported by the system."""
+
     DSRC = "dsrc"
     PC5 = "pc5"
     FiveG = "5g"
@@ -61,6 +63,7 @@ class NetworkState:
         pc5_*: C-V2X PC5 sidelink measurements
         fiveg_*: 5G SA measurements
     """
+
     timestamp_ms: int
     latitude: float
     longitude: float
@@ -142,6 +145,7 @@ class QueueContext:
         target_latency_ms: Application latency requirement (must be > 0)
         target_pdr: Application PDR requirement (0.0 to 1.0)
     """
+
     queue_depth: int
     avg_packet_size_bytes: int
     urgency_level: float  # 0.0 (low) to 1.0 (critical)
@@ -157,7 +161,9 @@ class QueueContext:
         if not (0.0 <= self.urgency_level <= 1.0):
             raise ValueError(f"urgency_level must be 0.0-1.0, got {self.urgency_level}")
         if not (-1.0 <= self.recent_pdr_trend <= 1.0):
-            raise ValueError(f"recent_pdr_trend must be -1.0 to 1.0, got {self.recent_pdr_trend}")
+            raise ValueError(
+                f"recent_pdr_trend must be -1.0 to 1.0, got {self.recent_pdr_trend}"
+            )
         if not (0.0 <= self.target_pdr <= 1.0):
             raise ValueError(f"target_pdr must be 0.0-1.0, got {self.target_pdr}")
 
@@ -213,6 +219,7 @@ class RATDecision:
         recommended_max_packet_size: Optional packet size recommendation
         model_type: Model architecture used (lstm, gru, rnn)
     """
+
     selected_rat: RATType
     confidence: float  # 0.0 to 1.0
     predicted_latency_ms: float
@@ -273,6 +280,7 @@ class PacketSizeDecision:
         priority_level: 802.1Q priority (0-7)
         send_rate_hz: Transmission rate in packets per second
     """
+
     packet_size_bytes: int
     fragment_count: int  # 1 = no fragmentation
     priority_level: int  # 0-7
@@ -314,6 +322,7 @@ class TransmissionOutcome:
         delivered: Whether packet was successfully delivered
         network_state: Network conditions at transmission time
     """
+
     timestamp_ms: int
     rat_used: RATType
     packet_size_bytes: int

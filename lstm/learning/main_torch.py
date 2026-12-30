@@ -186,8 +186,10 @@ class TorchMetricsLogger:
         val_rmse_pdr = logs.get("val_pdr_rmse")
         total_val_loss = logs.get("val_loss")
 
-        total_train_rmse = np.sqrt(total_train_loss) if total_train_loss else None
-        total_val_rmse = np.sqrt(total_val_loss) if total_val_loss else None
+        total_train_rmse = (
+            np.sqrt(total_train_loss) if total_train_loss is not None else None
+        )
+        total_val_rmse = np.sqrt(total_val_loss) if total_val_loss is not None else None
 
         filepath = os.path.join(
             config.OUTPUT_DIR, f"{self.filename}_{self.rat}_training_log_pt.csv"
@@ -344,12 +346,14 @@ def main():
 
     files = []
     if PATH:
-        files = find_files_with_string(PATH, f"trim_{RAT}")
+        files = sorted(find_files_with_string(PATH, f"trim_{RAT}"))
+        if not files and not DATA_NPZ:
+            raise ValueError(f"No matching files found for trim_{RAT} in {PATH}")
     new_file = None
     if PATH_NEW:
         if not os.path.exists(PATH_NEW):
             raise ValueError(f"New data path not found: {PATH_NEW}")
-        new_files = find_files_with_string(PATH_NEW, f"trim_{RAT}")
+        new_files = sorted(find_files_with_string(PATH_NEW, f"trim_{RAT}"))
         if not new_files:
             raise ValueError(f"No matching files found for trim_{RAT} in {PATH_NEW}")
         new_file = new_files[0]

@@ -193,91 +193,14 @@ def stage_trim(args) -> None:
 
     banner("Stage 1: Trimming raw logs")
 
-    from scripts.trimmers import (
-        find_files_with_string,
-        trim_sa,
-        trim_pc5,
-        trim_dsrc,
-        get_first_timestamp,
-        append_files,
-    )
+    from scripts.trimmers import trim_folder
 
-    RAW = args.raw_data
-    # Write trimmed output to --data if provided, otherwise into --raw_data
-    OUT = args.data if args.data else RAW
-
-    if OUT != RAW:
-        os.makedirs(OUT, exist_ok=True)
-        print(f"Raw logs:       {RAW}")
-        print(f"Trimmed output: {OUT}")
-
-    # Raw logs are not CSVs; exclude pipeline outputs that may be in the same dir
-    files_dsrc = [
-        f for f in find_files_with_string(RAW, "dsrc") if not f.endswith(".csv")
-    ]
-    files_pc5 = [
-        f for f in find_files_with_string(RAW, "pc5") if not f.endswith(".csv")
-    ]
-    files_5g = [f for f in find_files_with_string(RAW, "5g") if not f.endswith(".csv")]
-    print("Matching DSRC files: ", files_dsrc)
-    print("Matching PC5 files: ", files_pc5)
-    print("Matching 5G files: ", files_5g)
-
-    sa_data = trim_sa(files_5g, os.path.join(OUT, "trim_5g.csv"), RAW)
-
-    combined_out_pc5 = 0
-    combined_out_dsrc = 0
-    trimmed_files_pc5 = []
-    trimmed_files_dsrc = []
-
-    for i, file in enumerate(files_pc5):
-        output_file_pc5 = f"trim_pc5_{i}.csv"
-        output_file_dsrc = f"trim_dsrc_{i}.csv"
-        print("Trimming PC5 file ", file)
-        out_pc5, pc5_data = trim_pc5(
-            os.path.join(RAW, file), os.path.join(OUT, output_file_pc5)
-        )
-        print(f"Generated {out_pc5} lines for PC5")
-        combined_out_pc5 += out_pc5
-
-        rsu_id = file.split("_")[2]
-        try:
-            log_dsrc = [f for f in files_dsrc if rsu_id in f][0]
-        except IndexError:
-            print("No matching DSRC file found for ", file)
-            trimmed_files_pc5.append(os.path.join(OUT, output_file_pc5))
-            continue
-
-        print("Trimming DSRC file ", log_dsrc)
-        out_dsrc = trim_dsrc(
-            os.path.join(RAW, log_dsrc),
-            os.path.join(OUT, output_file_dsrc),
-            pc5_data,
-            sa_data,
-        )
-        print(f"Generated {out_dsrc} lines for DSRC")
-        combined_out_dsrc += out_dsrc
-        trimmed_files_pc5.append(os.path.join(OUT, output_file_pc5))
-        trimmed_files_dsrc.append(os.path.join(OUT, output_file_dsrc))
-
-    trimmed_files_pc5.sort(key=get_first_timestamp)
-    append_files(os.path.join(OUT, "trim_pc5.csv"), trimmed_files_pc5)
-    print(
-        f"Combined trimmed PC5 files into trim_pc5.csv. Total lines: {combined_out_pc5}"
-    )
-
-    trimmed_files_dsrc.sort(key=get_first_timestamp)
-    append_files(os.path.join(OUT, "trim_dsrc.csv"), trimmed_files_dsrc)
-    print(
-        f"Combined trimmed DSRC files into trim_dsrc.csv. Total lines: {combined_out_dsrc}"
-    )
-
-    # Clean up intermediate per-RSU trimmed files
-    for f in trimmed_files_pc5 + trimmed_files_dsrc:
-        os.remove(f)
+    raw_dir = args.raw_data
+    out_dir = args.data if args.data else raw_dir
+    trim_folder(raw_dir, out_dir=out_dir)
 
     if not args.data:
-        args.data = RAW
+        args.data = raw_dir
 
 
 def stage_match(args) -> None:
@@ -309,6 +232,7 @@ def stage_train(args) -> None:
     from learning.main_torch import (
         load_csv_data,
         prepare_data,
+        resolve_load_model_path,
         train_single_model_torch,
     )
     from learning.model_torch import (
@@ -325,7 +249,7 @@ def stage_train(args) -> None:
         MODEL_DIR,
         OUTPUT_DIR,
     )
-    from utils import find_files_with_string, get_latest_model, ensure_dir_exists
+    from utils import find_files_with_string, ensure_dir_exists
 
     target_device = resolve_torch_device(args.device)
     print(f"PyTorch training device: {target_device} (requested: {args.device})")
@@ -384,20 +308,9 @@ def stage_train(args) -> None:
                 new_file = new_files[0]
 
         # Determine model loading strategy
-        if args.load == "none":
-            model_path = None
-            do_load = False
-        elif args.load and args.load != "existing":
-            model_path = os.path.join(MODEL_DIR, os.path.basename(args.load))
-            do_load = True
-        else:
-            existing = get_latest_model(MODEL_TYPE, rat)
-            if existing:
-                model_path = existing
-                do_load = True
-            else:
-                model_path = None
-                do_load = False
+        load_arg = None if args.load == "existing" else args.load
+        model_path = resolve_load_model_path(load_arg, MODEL_TYPE, rat, MODEL_DIR)
+        do_load = args.load != "none" and model_path is not None
 
         # Load and preprocess raw CSV data (skip if NPZ provided)
         df, df_new = None, None
@@ -418,7 +331,7 @@ def stage_train(args) -> None:
 
         # Load existing model or train new one
         if do_load and model_path and os.path.exists(model_path):
-            if MODEL_TYPE not in model_path:
+            if MODEL_TYPE not in os.path.basename(model_path):
                 raise ValueError(
                     f"Model file '{model_path}' does not match type '{MODEL_TYPE}'"
                 )
@@ -497,14 +410,11 @@ def stage_selection(args) -> None:
     target_device = resolve_torch_device(args.device)
 
     print(
-        f"_ Processing all input CSVs with model type(s): {model_types} (device: {target_device})"
+        f"Processing matched CSVs with model type(s): {model_types} (device: {target_device})"
     )
-
-    # Build super_merged from matched CSVs
-    print("_ Merging into the super-CSV.")
     super_df = merge_csvs(INPUT)
 
-    # Predict directly on super_merged full per-RAT features — no intermediate files
+    # Predict directly on super_merged full per-RAT features
     for mt in model_types:
         for rat in RATS:
             model_path = get_latest_model(mt, rat)
@@ -517,17 +427,12 @@ def stage_selection(args) -> None:
             super_df[f"pred_pdr_{rat}_{mt}"] = pdr
             print(f"  {rat}: {mt} predictions done.")
 
-    print("_ Predictions added.")
-    print("_ Sending to the selection algorithm.")
     for mt in model_types:
         super_df[f"Best_RAT_{mt}"] = super_df.apply(select_best_rat, args=(mt,), axis=1)
-    print("_ Adding opportunistic algorithm.")
     super_df = opportunistic_best_rat(super_df)
-    print("_ Algorithms done.")
     out_path = os.path.join(INPUT, "bestRAT_super.csv")
-    print(f"_ Saving. {out_path}")
     super_df.to_csv(out_path, index=False)
-    print("_ All done.")
+    print(f"Saved RAT selection results to {out_path}")
 
 
 def stage_feedback(args, merged_csv: str) -> None:

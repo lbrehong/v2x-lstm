@@ -39,18 +39,12 @@ from config import (
     PDR_AVAILABILITY_THRESHOLD,
     OPPORTUNISTIC_PDR_THRESHOLD,
     LATENCY_TIE_MARGIN_MS,
-    create_gps_scaler,
-    create_latency_scaler,
     create_all_scalers,
 )
 from utils import get_latest_model
 from learning.model_torch import load_torch_model, automatic_train_torch
 from learning.data_preprocessing import preprocess_lstm_input
 from selection.file_integration import process_batch
-
-# Initialize scalers for coordinate and latency transformations
-gps_scaler = create_gps_scaler()
-latency_scalers = {rat: create_latency_scaler(rat) for rat in ("5g", "pc5", "dsrc")}
 
 
 def grab_gps(df):
@@ -550,24 +544,23 @@ def process_file(input_csv, model_type, output_csv, input_dir, device="auto"):
 def visualize_rat_map(output_csv, map_output="rat_map", output_dir=OUTPUT_DIR):
     """Generate map visualization of RAT selection."""
     color_map = {"dsrc": "blue", "pc5": "orange", "5g": "green"}
-    # Use local list to avoid mutating global MODELS
     models_with_opp = MODELS + ["opp"]
+    df = pd.read_csv(output_csv)
 
     for model_type in models_with_opp:
-        df = pd.read_csv(output_csv)
+        col = f"Best_RAT_{model_type}"
+        if col not in df.columns:
+            continue
         start_location = [df.iloc[0]["tx_latitude"], df.iloc[0]["tx_longitude"]]
         m = folium.Map(location=start_location, zoom_start=14, tiles="OpenStreetMap")
 
+        lats = df["tx_latitude"].to_numpy()
+        lons = df["tx_longitude"].to_numpy()
+        rats = df[col].to_numpy()
         for i in range(len(df) - 1):
-            lat1, lon1, rat1 = df.iloc[i][
-                ["tx_latitude", "tx_longitude", f"Best_RAT_{model_type}"]
-            ]
-            lat2, lon2, rat2 = df.iloc[i + 1][
-                ["tx_latitude", "tx_longitude", f"Best_RAT_{model_type}"]
-            ]
             folium.PolyLine(
-                [(lat1, lon1), (lat2, lon2)],
-                color=color_map.get(rat1, "gray"),
+                [(lats[i], lons[i]), (lats[i + 1], lons[i + 1])],
+                color=color_map.get(rats[i], "gray"),
                 weight=5,
                 opacity=0.8,
             ).add_to(m)
@@ -578,26 +571,12 @@ def visualize_rat_map(output_csv, map_output="rat_map", output_dir=OUTPUT_DIR):
 
 def get_latencies(df, scheme_column):
     """Extract latencies based on selected RAT for each scheme."""
-    return df.apply(
-        lambda row: (
-            row[f"latency_ms_{row[scheme_column].lower()}"]
-            if pd.notna(row[scheme_column])
-            else None
-        ),
-        axis=1,
-    )
+    return get_metric(df, scheme_column, "latency_ms")
 
 
 def get_pdr(df, scheme_column):
-    """Extract PDR based on selected RAT for each scheme."""
-    return df.apply(
-        lambda row: (
-            row[f"pdr_{row[scheme_column].lower()}"] * 100
-            if pd.notna(row[scheme_column])
-            else None
-        ),
-        axis=1,
-    )
+    """Extract PDR (percentage) based on selected RAT for each scheme."""
+    return pd.to_numeric(get_metric(df, scheme_column, "pdr"), errors="coerce") * 100
 
 
 def make_histogram_latency(input_csv, output_dir=OUTPUT_DIR):
@@ -906,16 +885,9 @@ if __name__ == "__main__":
             # Directory mode: process matched_*.csv files
             model_types = MODELS if MODEL_TYPE == "all" else [MODEL_TYPE]
 
-            print("__________________________________")
-            print("____________ LET'S GO ____________")
-            print("__________________________________")
-            print(f"_ Processing all input CSVs with model type(s): {model_types}")
-
-            # Build super_merged from matched CSVs
-            print("_ Merging into the super-CSV.")
+            print(f"Processing matched CSVs with model type(s): {model_types}")
             super_df = merge_csvs(INPUT)
 
-            # Predict directly on super_merged full per-RAT features — no intermediate files
             for mt in model_types:
                 for rat in RATS:
                     model_path = get_latest_model(mt, rat)
@@ -928,19 +900,14 @@ if __name__ == "__main__":
                     super_df[f"pred_pdr_{rat}_{mt}"] = pdr
                     print(f"  {rat}: {mt} predictions done.")
 
-            print("_ Predictions added.")
-            print("_ Sending to the selection algorithm.")
             for mt in model_types:
                 super_df[f"Best_RAT_{mt}"] = super_df.apply(
                     select_best_rat, args=(mt,), axis=1
                 )
-            print("_ Adding opportunistic algorithm.")
             super_df = opportunistic_best_rat(super_df)
-            print("_ Algorithms done.")
             out_path = os.path.join(INPUT, "bestRAT_super.csv")
-            print(f"_ Saving. {out_path}")
             super_df.to_csv(out_path, index=False)
-            print("_ All done.")
+            print(f"Saved RAT selection results to {out_path}")
         else:
             # Single CSV file mode
             process_file(

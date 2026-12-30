@@ -8,6 +8,7 @@ All calculations are based on 3GPP/IEEE PHY-layer parameters defined in config.R
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -235,6 +236,7 @@ def _bianchi_tau_saturated(p: float, w0: int, m: int) -> float:
     return 2.0 / (1.0 + w0 * ((1.0 - p) * geo_sum + two_p**m))
 
 
+@lru_cache(maxsize=2048)
 def _bianchi_collision_probability(
     n: int,
     cw_min: int = 15,
@@ -472,6 +474,7 @@ def _pc5_slot_geometry(
     return n_csr, slots_per_pkt, subframes_per_pkt, n_subframes, total_slots
 
 
+@lru_cache(maxsize=4096)
 def _sbsps_collision_probability(
     n_vehicles: int,
     n_csr: int,

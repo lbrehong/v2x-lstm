@@ -7,14 +7,17 @@ This module provides functions for:
 - Generating LSTM-compatible time series sequences
 - Inverse transforming predictions back to original scale
 """
+
 import numpy as np
 import pandas as pd
 from collections import deque
 from tqdm import tqdm
 
 from config import (
-    MIN_LAT, MIN_LON,
-    FEATURE_COLS, TARGET_COLS,
+    MIN_LAT,
+    MIN_LON,
+    FEATURE_COLS,
+    TARGET_COLS,
     create_all_scalers,
 )
 
@@ -52,34 +55,32 @@ def compute_pdr_rolling(df, time_column, window_size=1, packet_interval_ms=20):
     expected_packets_per_window = window_size * (1000 / packet_interval_ms)
 
     timestamps = df["tx_timestamp_sec"].to_numpy(dtype=float)
-    rolling_window = deque()  # Efficient FIFO for sliding window
-    pdr_values = np.zeros(len(df))
+    n = len(timestamps)
 
-    for i, t in enumerate(timestamps):
-        # Remove packets outside the window
-        while rolling_window and rolling_window[0] < t - window_size:
-            rolling_window.popleft()
+    if n == 0:
+        pdr_values = np.zeros(0, dtype=float)
+    elif n == 1 or np.all(timestamps[1:] >= timestamps[:-1]):
+        # Vectorized O(N log N) path for monotonically non-decreasing timestamps
+        left_idx = np.searchsorted(timestamps, timestamps - window_size, side="left")
+        counts = np.arange(n) - left_idx + 1
+        pdr_values = np.minimum(counts / expected_packets_per_window, 1.0)
+    else:
+        # Exact deque fallback for non-monotonic timestamps
+        rolling_window = deque()
+        pdr_values = np.zeros(n, dtype=float)
+        for i, t in enumerate(timestamps):
+            while rolling_window and rolling_window[0] < t - window_size:
+                rolling_window.popleft()
+            rolling_window.append(t)
+            pdr_values[i] = min(len(rolling_window) / expected_packets_per_window, 1.0)
 
-        # Add current packet to window
-        rolling_window.append(t)
-
-        # Compute PDR as ratio of received to expected packets
-        pdr_values[i] = len(rolling_window) / expected_packets_per_window
-        if pdr_values[i] > 1.0:
-            pdr_values[i] = 1.0  # Cap at 100%
-
-    # Add PDR column to DataFrame
-    new_column = pd.Series(pdr_values, index=df.index)
-    try:
-        df["pdr"] = new_column
-    except ValueError:
-        if len(df) != len(new_column):
-            print("Error: Length mismatch between DataFrame and PDR values")
-            raise
+    df["pdr"] = pd.Series(pdr_values, index=df.index)
     return df
 
 
-def generate_lstm_sequences(data, feature_cols, target_cols, seq_length, batch_size=1024):
+def generate_lstm_sequences(
+    data, feature_cols, target_cols, seq_length, batch_size=1024
+):
     """
     Generate LSTM-compatible sequences in memory-efficient batches.
 
@@ -104,16 +105,26 @@ def generate_lstm_sequences(data, feature_cols, target_cols, seq_length, batch_s
         - y_batch shape: (batch_size, n_targets)
     """
     num_samples = len(data) - seq_length
+    if num_samples <= 0:
+        return
 
-    # Extract numpy arrays once for fast slicing (avoids DataFrame.iloc overhead per iteration)
-    features = data[feature_cols].values
-    targets = data[target_cols].values
+    # Extract numpy arrays once and build zero-copy sliding window view
+    features = data[feature_cols].to_numpy()
+    targets = data[target_cols].to_numpy()
+    all_windows = np.lib.stride_tricks.sliding_window_view(
+        features[:-1], window_shape=seq_length, axis=0
+    ).transpose(0, 2, 1)
 
-    for i in tqdm(range(0, num_samples, batch_size), desc="Generating sequences", unit="batch"):
+    for i in tqdm(
+        range(0, num_samples, batch_size),
+        desc="Generating sequences",
+        unit="batch",
+        disable=None,
+    ):
         end = min(i + batch_size, num_samples)
-        x_batch = np.array([features[j: j + seq_length] for j in range(i, end)])
-        y_batch = targets[i + seq_length: end + seq_length]
-        yield x_batch, y_batch
+        yield np.ascontiguousarray(all_windows[i:end]), targets[
+            i + seq_length : end + seq_length
+        ]
 
 
 def preprocess_lstm_input(df, new, rat, target_cols, seq_length):
@@ -147,7 +158,7 @@ def preprocess_lstm_input(df, new, rat, target_cols, seq_length):
 
     feature_cols = FEATURE_COLS[rat]
     scalers = create_all_scalers(rat)
-    gps_scaler = scalers['tx_latitude']
+    gps_scaler = scalers["tx_latitude"]
 
     # Select only the columns needed for this RAT
     df = df[feature_cols].copy()
@@ -160,39 +171,44 @@ def preprocess_lstm_input(df, new, rat, target_cols, seq_length):
     df = df.dropna()
 
     # Filter out rows with default/invalid GPS coordinates
-    df = df[~((df['tx_latitude'] == MIN_LAT) & (df['tx_longitude'] == MIN_LON))]
+    df = df[~((df["tx_latitude"] == MIN_LAT) & (df["tx_longitude"] == MIN_LON))]
 
     # Normalize all features to [0, 1] range using predefined bounds
-    print("Normalizing features...")
+    # Pass numpy arrays to avoid sklearn feature-name warnings
     gps_flag = False
     for col in feature_cols:
-        if col in ('tx_latitude', 'tx_longitude'):
-            # GPS coordinates normalized together (2D scaler)
+        if col in ("tx_latitude", "tx_longitude"):
             if not gps_flag:
                 try:
-                    df[['tx_latitude', 'tx_longitude']] = gps_scaler.transform(
-                        df[['tx_latitude', 'tx_longitude']])
+                    df[["tx_latitude", "tx_longitude"]] = gps_scaler.transform(
+                        df[["tx_latitude", "tx_longitude"]].to_numpy()
+                    )
                 except ValueError:
-                    print("Warning: NaN GPS values detected, skipping GPS normalization")
+                    print(
+                        "Warning: NaN GPS values detected, skipping GPS normalization"
+                    )
                 gps_flag = True
         else:
-            # Each other feature normalized independently
-            df[col] = scalers[col].transform(df[[col]])
+            df[col] = scalers[col].transform(df[[col]].to_numpy())
 
     # Generate 3D sequences for LSTM: (samples, timesteps, features)
-    print("Converting to LSTM sequences...")
     x_sequences_train, y_sequences_train = [], []
     if new:
-        print(f"Generating {len(df) - seq_length} sequences...")
-        for x_batch, y_batch in generate_lstm_sequences(df, feature_cols, target_cols, seq_length):
+        n_expected = max(0, len(df) - seq_length)
+        print(f"Generating {n_expected} sequences for {rat}...")
+        for x_batch, y_batch in generate_lstm_sequences(
+            df, feature_cols, target_cols, seq_length
+        ):
             x_sequences_train.append(x_batch)
             y_sequences_train.append(y_batch)
-        # Concatenate all batches into single arrays
-        x_sequences_train = np.concatenate(x_sequences_train, axis=0)
-        y_sequences_train = np.concatenate(y_sequences_train, axis=0)
+        if x_sequences_train:
+            x_sequences_train = np.concatenate(x_sequences_train, axis=0)
+            y_sequences_train = np.concatenate(y_sequences_train, axis=0)
+        else:
+            x_sequences_train = np.empty((0, seq_length, len(feature_cols)))
+            y_sequences_train = np.empty((0, len(target_cols)))
 
-    print("Preprocessing complete.")
-    return np.array(x_sequences_train), np.array(y_sequences_train), scalers
+    return np.asarray(x_sequences_train), np.asarray(y_sequences_train), scalers
 
 
 def inverse_transform(scalers, csv):
@@ -209,22 +225,39 @@ def inverse_transform(scalers, csv):
     Output:
         Creates a new file at '{csv}_scaled' with denormalized values
     """
-    log_df = pd.read_csv(csv, header=None,
-                         names=["latitude", "longitude", "pred_latency", "actual_latency",
-                                "mae_latency", "rmse_latency",
-                                "pred_pdr", "actual_pdr", "mae_pdr", "rmse_pdr"])
+    log_df = pd.read_csv(
+        csv,
+        header=None,
+        names=[
+            "latitude",
+            "longitude",
+            "pred_latency",
+            "actual_latency",
+            "mae_latency",
+            "rmse_latency",
+            "pred_pdr",
+            "actual_pdr",
+            "mae_pdr",
+            "rmse_pdr",
+        ],
+    )
 
     # Inverse transform GPS coordinates
-    log_df[['latitude', 'longitude']] = scalers['tx_latitude'].inverse_transform(
-        log_df[['latitude', 'longitude']])
+    log_df[["latitude", "longitude"]] = scalers["tx_latitude"].inverse_transform(
+        log_df[["latitude", "longitude"]]
+    )
 
     # Inverse transform latency values (both predicted and actual)
-    log_df['pred_latency'] = scalers['latency_ms'].inverse_transform(log_df[['pred_latency']])
-    log_df['actual_latency'] = scalers['latency_ms'].inverse_transform(log_df[['actual_latency']])
+    log_df["pred_latency"] = scalers["latency_ms"].inverse_transform(
+        log_df[["pred_latency"]]
+    )
+    log_df["actual_latency"] = scalers["latency_ms"].inverse_transform(
+        log_df[["actual_latency"]]
+    )
 
     # Inverse transform PDR values
-    log_df['pred_pdr'] = scalers['pdr'].inverse_transform(log_df[['pred_pdr']])
-    log_df['actual_pdr'] = scalers['pdr'].inverse_transform(log_df[['actual_pdr']])
+    log_df["pred_pdr"] = scalers["pdr"].inverse_transform(log_df[["pred_pdr"]])
+    log_df["actual_pdr"] = scalers["pdr"].inverse_transform(log_df[["actual_pdr"]])
 
     # MAE and RMSE columns are already in original units — leave as-is
 

@@ -9,32 +9,35 @@ Two modes are supported:
   then queue simulator processes the output.
 - Phase 2 (Interleaved): Row-by-row file exchange for coupling study.
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import time
-from typing import Optional, List, Dict, Callable
+from typing import Optional, Dict, Callable
 import pandas as pd
 
-from api_types import (
-    RATType, NetworkState, QueueContext, RATDecision,
-    PacketSizeDecision, TransmissionOutcome,
-)
+from api_types import RATType, NetworkState, QueueContext, RATDecision
 from selection.api import RATSelectionAPI
 from config import OUTPUT_DIR
-from utils import safe_float as _safe_float, row_to_network_state as _row_to_network_state
+from utils import (
+    safe_float as _safe_float,
+    row_to_network_state as _row_to_network_state,
+)
 
 
 # =============================================================================
 # Phase 1: Batch Sequential Processing
 # =============================================================================
 
+
 def process_batch(
     input_csv: str,
     output_csv: str,
     model_type: str = "lstm",
-    include_all_predictions: bool = True
+    include_all_predictions: bool = True,
 ) -> pd.DataFrame:
     """
     Process entire dataset and output RAT decisions to CSV.
@@ -111,6 +114,7 @@ def process_batch(
 # Phase 2: Interleaved File Exchange
 # =============================================================================
 
+
 class FileExchangeCoordinator:
     """
     Coordinates interleaved file exchange between RAT selector and queue simulator.
@@ -139,7 +143,7 @@ class FileExchangeCoordinator:
         exchange_dir: str,
         model_type: str = "lstm",
         poll_interval_ms: int = 100,
-        timeout_ms: int = 5000
+        timeout_ms: int = 5000,
     ):
         """
         Initialize the file exchange coordinator.
@@ -167,7 +171,9 @@ class FileExchangeCoordinator:
         # Ensure exchange directory exists
         os.makedirs(exchange_dir, exist_ok=True)
 
-    def run_rat_selector_loop(self, on_decision: Optional[Callable[[int, RATDecision], None]] = None):
+    def run_rat_selector_loop(
+        self, on_decision: Optional[Callable[[int, RATDecision], None]] = None
+    ):
         """
         Run the RAT selector in a loop, responding to network state updates.
 
@@ -221,7 +227,7 @@ class FileExchangeCoordinator:
         input_csv: str,
         output_log: str,
         queue_write_callback: Optional[Callable[[int, NetworkState], None]] = None,
-        dtmc_step_callback: Optional[Callable[[int, RATDecision], None]] = None
+        dtmc_step_callback: Optional[Callable[[int, RATDecision], None]] = None,
     ):
         """
         Run the coordinator that drives the interleaved exchange.
@@ -277,11 +283,13 @@ class FileExchangeCoordinator:
                 "selected_rat": decision.selected_rat.value if decision else "NaN",
             }
             if decision:
-                result.update({
-                    "pred_latency": decision.predicted_latency_ms,
-                    "pred_pdr": decision.predicted_pdr,
-                    "confidence": decision.confidence,
-                })
+                result.update(
+                    {
+                        "pred_latency": decision.predicted_latency_ms,
+                        "pred_pdr": decision.predicted_pdr,
+                        "confidence": decision.confidence,
+                    }
+                )
             results.append(result)
 
             # Progress
@@ -386,6 +394,7 @@ class FileExchangeCoordinator:
 # Phase 2 Alternative: Append-Only Logs
 # =============================================================================
 
+
 class AppendOnlyLogger:
     """
     Simple append-only logging for Phase 2 without explicit synchronization.
@@ -424,11 +433,13 @@ class AppendOnlyLogger:
         """Initialize log files with headers."""
         if not os.path.exists(self.rat_log_path):
             with open(self.rat_log_path, "w") as f:
-                f.write("step,timestamp_ms,latitude,longitude,selected_rat,"
-                        "pred_latency,pred_pdr,confidence,"
-                        "pred_latency_dsrc,pred_pdr_dsrc,"
-                        "pred_latency_pc5,pred_pdr_pc5,"
-                        "pred_latency_5g,pred_pdr_5g\n")
+                f.write(
+                    "step,timestamp_ms,latitude,longitude,selected_rat,"
+                    "pred_latency,pred_pdr,confidence,"
+                    "pred_latency_dsrc,pred_pdr_dsrc,"
+                    "pred_latency_pc5,pred_pdr_pc5,"
+                    "pred_latency_5g,pred_pdr_5g\n"
+                )
 
     def process_input_data(self, input_csv: str):
         """
@@ -476,13 +487,25 @@ class AppendOnlyLogger:
     def _append_to_log(self, entry: Dict):
         """Append entry to RAT selector log."""
         with open(self.rat_log_path, "a") as f:
-            values = [str(entry.get(col, "")) for col in [
-                "step", "timestamp_ms", "latitude", "longitude", "selected_rat",
-                "pred_latency", "pred_pdr", "confidence",
-                "pred_latency_dsrc", "pred_pdr_dsrc",
-                "pred_latency_pc5", "pred_pdr_pc5",
-                "pred_latency_5g", "pred_pdr_5g"
-            ]]
+            values = [
+                str(entry.get(col, ""))
+                for col in [
+                    "step",
+                    "timestamp_ms",
+                    "latitude",
+                    "longitude",
+                    "selected_rat",
+                    "pred_latency",
+                    "pred_pdr",
+                    "confidence",
+                    "pred_latency_dsrc",
+                    "pred_pdr_dsrc",
+                    "pred_latency_pc5",
+                    "pred_pdr_pc5",
+                    "pred_latency_5g",
+                    "pred_pdr_5g",
+                ]
+            ]
             f.write(",".join(values) + "\n")
 
     def get_last_processed_step(self) -> int:
@@ -516,18 +539,30 @@ class AppendOnlyLogger:
 # CLI Entry Points
 # =============================================================================
 
+
 def main():
     """CLI entry point for file integration."""
     import argparse
 
     parser = argparse.ArgumentParser(description="File-based RAT selection integration")
-    parser.add_argument("--mode", choices=["batch", "exchange", "append"],
-                        required=True, help="Integration mode")
+    parser.add_argument(
+        "--mode",
+        choices=["batch", "exchange", "append"],
+        required=True,
+        help="Integration mode",
+    )
     parser.add_argument("--input", type=str, required=True, help="Input CSV path")
     parser.add_argument("--output", type=str, help="Output path")
-    parser.add_argument("--model_type", type=str, default="lstm",
-                        choices=["lstm", "gru", "rnn"], help="Model type")
-    parser.add_argument("--exchange_dir", type=str, help="Exchange directory for Phase 2")
+    parser.add_argument(
+        "--model_type",
+        type=str,
+        default="lstm",
+        choices=["lstm", "gru", "rnn"],
+        help="Model type",
+    )
+    parser.add_argument(
+        "--exchange_dir", type=str, help="Exchange directory for Phase 2"
+    )
 
     args = parser.parse_args()
 

@@ -52,14 +52,16 @@ def get_latest_model(
     pattern = os.path.join(model_dir, f"*{model_type}_{rat}_*.{extension}")
     model_files = glob.glob(pattern)
 
-    regex = re.compile(rf"(?:retrained_)?{model_type}_{rat}_(\d+)\.{extension}")
+    regex = re.compile(
+        rf"(?:retrained_)?{re.escape(model_type)}_{re.escape(rat)}_(\d+)\.{re.escape(extension)}"
+    )
     files_with_time = []
 
     for filepath in model_files:
         basename = os.path.basename(filepath)
         if not include_retrained and basename.startswith("retrained_"):
             continue
-        match = regex.search(basename)
+        match = regex.fullmatch(basename)
         if match:
             files_with_time.append((filepath, int(match.group(1))))
 
@@ -73,14 +75,8 @@ def get_latest_model(
 
 
 def ensure_dir_exists(directory: str) -> None:
-    """
-    Create directory if it doesn't exist.
-
-    Args:
-        directory: Path to directory
-    """
-    if not os.path.exists(directory):
-        os.makedirs(directory)
+    """Create directory if it doesn't exist."""
+    os.makedirs(directory, exist_ok=True)
 
 
 def safe_float(value) -> Optional[float]:

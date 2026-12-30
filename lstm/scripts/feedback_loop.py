@@ -162,6 +162,50 @@ def _step_queue_backlog(
     return delivered, sim_latency, corrected_pdr, logged_depth
 
 
+def _compute_base_tx_latency(
+    rat: RATType, packet_size: int, base_packet_size: int
+) -> float:
+    """Compute single-packet base link latency with RAT-specific jitter and size scaling."""
+    tx_time = calculate_tx_time_ms(packet_size, rat)
+    base_lat = get_base_latency_ms(rat)
+    jitter = (
+        (0.5 + random.random())
+        if rat == RATType.DSRC
+        else (0.8 + 0.4 * random.random())
+    )
+    size_factor = packet_size / base_packet_size
+    return (base_lat + tx_time) * jitter * (0.95 + 0.1 * size_factor)
+
+
+def _compute_tx_schedule(
+    sim_tx_interval_ms: Optional[int], n_rows: int
+) -> Tuple[float, float, int, str]:
+    """Return (sim_dt_s, repeat_factor, total_tx_steps, tx_label) for a feedback run."""
+    data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
+    sim_dt = (
+        sim_tx_interval_ms if sim_tx_interval_ms is not None else data_interval_ms
+    ) / 1000.0
+    repeat_factor = (
+        data_interval_ms / sim_tx_interval_ms if sim_tx_interval_ms is not None else 1.0
+    )
+    total_tx_steps = int(n_rows * repeat_factor)
+    tx_label = (
+        f"{sim_tx_interval_ms}ms (override)"
+        if sim_tx_interval_ms
+        else "per-RAT defaults"
+    )
+    if repeat_factor != 1.0:
+        print(
+            f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
+            f"effective TX steps: ~{total_tx_steps}"
+        )
+        if repeat_factor > 20:
+            print(
+                f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow"
+            )
+    return sim_dt, repeat_factor, total_tx_steps, tx_label
+
+
 def _simulate_tx(
     rat: RATType,
     packet_size: int,
@@ -177,17 +221,7 @@ def _simulate_tx(
         correction_exponent,
     )
     delivered = random.random() < corrected_pdr
-
-    tx_time = calculate_tx_time_ms(packet_size, rat)
-    base_lat = get_base_latency_ms(rat)
-
-    if rat == RATType.DSRC:
-        jitter = 0.5 + random.random()
-    else:
-        jitter = 0.8 + 0.4 * random.random()
-
-    size_factor = packet_size / base_packet_size
-    latency = (base_lat + tx_time) * jitter * (0.95 + 0.1 * size_factor)
+    latency = _compute_base_tx_latency(rat, packet_size, base_packet_size)
     return delivered, latency, corrected_pdr
 
 
@@ -274,16 +308,7 @@ def _simulate_tx_with_contention(
         delivered = random.random() < contended_pdr
 
     # 3. Base latency with jitter (same as _simulate_tx)
-    tx_time = calculate_tx_time_ms(packet_size, rat)
-    base_lat = get_base_latency_ms(rat)
-
-    if rat == RATType.DSRC:
-        jitter = 0.5 + random.random()
-    else:
-        jitter = 0.8 + 0.4 * random.random()
-
-    size_factor = packet_size / base_packet_size
-    base_latency = (base_lat + tx_time) * jitter * (0.95 + 0.1 * size_factor)
+    base_latency = _compute_base_tx_latency(rat, packet_size, base_packet_size)
 
     # 4. Contention latency
     if rat == RATType.PC5 and sps_allocation is not None and n_vehicles_on_rat > 1:
@@ -500,36 +525,13 @@ def run_feedback_loop(
     retrain_log: List[Dict] = []
 
     # Simulated time (seconds, aligned with CSV base cadence when override omitted)
-    data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
     sim_time = 0.0
-    sim_dt = (
-        sim_tx_interval_ms if sim_tx_interval_ms is not None else data_interval_ms
-    ) / 1000.0
+    sim_dt, repeat_factor, total_tx_steps, _ = _compute_tx_schedule(
+        sim_tx_interval_ms, len(df)
+    )
     successful_bytes = 0
     previous_rat: Optional[RATType] = None
     rat_switches = 0
-
-    # Compute repetition factor for TX rate simulation
-    if sim_tx_interval_ms is not None:
-        repeat_factor = data_interval_ms / sim_tx_interval_ms
-    else:
-        repeat_factor = 1.0
-
-    total_tx_steps = int(len(df) * repeat_factor)
-    tx_label = (
-        f"{sim_tx_interval_ms}ms (override)"
-        if sim_tx_interval_ms
-        else "per-RAT defaults"
-    )
-    if repeat_factor != 1.0:
-        print(
-            f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
-            f"effective TX steps: ~{total_tx_steps}"
-        )
-        if repeat_factor > 20:
-            print(
-                f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow"
-            )
 
     print(
         f"\nStarting feedback loop ({len(df)} data points, retrain every {retrain_interval})\n"
@@ -666,6 +668,8 @@ def run_feedback_loop(
             dtmc_size = dtmc.current_size if dtmc else packet_size
 
             # 9. Row-level log
+            logged_actual_lat = _actual_latency(state, selected_rat)
+            logged_actual_pdr = _actual_pdr(state, selected_rat)
             row_log.append(
                 {
                     "idx": idx,
@@ -676,20 +680,10 @@ def run_feedback_loop(
                     "pred_latency": round(decision.predicted_latency_ms, 4),
                     "pred_pdr": round(decision.predicted_pdr, 4),
                     "actual_latency": round(
-                        (
-                            _actual_latency(state, selected_rat)
-                            if _actual_latency(state, selected_rat) is not None
-                            else 0.0
-                        ),
-                        4,
+                        logged_actual_lat if logged_actual_lat is not None else 0.0, 4
                     ),
                     "actual_pdr": round(
-                        (
-                            _actual_pdr(state, selected_rat)
-                            if _actual_pdr(state, selected_rat) is not None
-                            else 0.0
-                        ),
-                        4,
+                        logged_actual_pdr if logged_actual_pdr is not None else 0.0, 4
                     ),
                     "sim_latency": round(sim_latency, 4),
                     "delivered": delivered,
@@ -949,33 +943,10 @@ def run_multi_vehicle_loop(
     vehicle_switches = [0] * num_vehicles
     vehicle_prev_rat: List[Optional[RATType]] = [None] * num_vehicles
 
-    data_interval_ms = max(TX_INTERVAL_MS.values())  # 50ms (coarsest CSV rate)
     sim_time = 0.0
-    sim_dt = (
-        sim_tx_interval_ms if sim_tx_interval_ms is not None else data_interval_ms
-    ) / 1000.0
-
-    # Compute repetition factor for TX rate simulation
-    if sim_tx_interval_ms is not None:
-        repeat_factor = data_interval_ms / sim_tx_interval_ms
-    else:
-        repeat_factor = 1.0
-
-    total_tx_steps = int(len(df) * repeat_factor)
-    tx_label = (
-        f"{sim_tx_interval_ms}ms (override)"
-        if sim_tx_interval_ms
-        else "per-RAT defaults"
+    sim_dt, repeat_factor, total_tx_steps, tx_label = _compute_tx_schedule(
+        sim_tx_interval_ms, len(df)
     )
-    if repeat_factor != 1.0:
-        print(
-            f"TX interval: {tx_label}, repeat factor: {repeat_factor:.3f}, "
-            f"effective TX steps: ~{total_tx_steps}"
-        )
-        if repeat_factor > 20:
-            print(
-                f"  WARNING: repeat_factor={repeat_factor:.1f} — simulation will be slow"
-            )
 
     print(
         f"Starting multi-vehicle feedback loop "
@@ -1331,6 +1302,8 @@ def run_multi_vehicle_loop(
                 dtmc_state = dtmc.current_state if dtmc else 0
                 dtmc_size = dtmc.current_size if dtmc else packet_size
 
+                logged_actual_lat = _actual_latency(state_v, selected_rat)
+                logged_actual_pdr = _actual_pdr(state_v, selected_rat)
                 row_log.append(
                     {
                         "idx": idx,
@@ -1342,19 +1315,11 @@ def run_multi_vehicle_loop(
                         "pred_latency": round(decision.predicted_latency_ms, 4),
                         "pred_pdr": round(decision.predicted_pdr, 4),
                         "actual_latency": round(
-                            (
-                                _actual_latency(state_v, selected_rat)
-                                if _actual_latency(state_v, selected_rat) is not None
-                                else 0.0
-                            ),
+                            logged_actual_lat if logged_actual_lat is not None else 0.0,
                             4,
                         ),
                         "actual_pdr": round(
-                            (
-                                _actual_pdr(state_v, selected_rat)
-                                if _actual_pdr(state_v, selected_rat) is not None
-                                else 0.0
-                            ),
+                            logged_actual_pdr if logged_actual_pdr is not None else 0.0,
                             4,
                         ),
                         "sim_latency": round(sim_latency, 4),
@@ -1471,21 +1436,23 @@ def run_multi_vehicle_loop(
     log_df = pd.DataFrame(row_log)
     rat_dist = log_df["selected_rat"].value_counts().to_dict() if len(log_df) else {}
 
+    per_vehicle_mean_lat = (
+        log_df.groupby("vehicle_id")["sim_latency"].mean().to_dict()
+        if len(log_df)
+        else {}
+    )
     per_vehicle_rows = []
     for v in range(num_vehicles):
         vpdr = vehicle_success[v] / vehicle_packets[v] if vehicle_packets[v] else 0
-        v_df = log_df[log_df["vehicle_id"] == v] if len(log_df) else pd.DataFrame()
-        v_duration = duration_s  # all vehicles share same time window
-        v_throughput = vehicle_bytes[v] / v_duration
+        v_mean_lat = per_vehicle_mean_lat.get(v, 0)
+        v_throughput = vehicle_bytes[v] / duration_s
         per_vehicle_rows.append(
             {
                 "vehicle_id": v,
                 "total_packets": vehicle_packets[v],
                 "successful_packets": vehicle_success[v],
                 "achieved_pdr": round(vpdr, 4),
-                "mean_sim_latency": (
-                    round(v_df["sim_latency"].mean(), 4) if len(v_df) else 0
-                ),
+                "mean_sim_latency": round(v_mean_lat, 4),
                 "rat_switches": vehicle_switches[v],
                 "successful_bytes": vehicle_bytes[v],
                 "throughput_bytes_per_s": round(v_throughput, 4),

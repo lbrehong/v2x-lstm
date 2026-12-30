@@ -41,3 +41,4 @@ results.ipynb
 !output/
 !output/**
 output/*.npz
+/output/

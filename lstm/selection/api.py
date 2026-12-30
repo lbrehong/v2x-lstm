@@ -10,10 +10,8 @@ Architecture:
     - Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
 
-import os
 from typing import Optional, Dict, Tuple, List
 import numpy as np
-import pandas as pd
 
 from api_types import (
     RATType,
@@ -25,9 +23,7 @@ from api_types import (
 )
 from config import (
     MODEL_DIR,
-    OUTPUT_DIR,
     TIMESTEPS,
-    TARGET_COLS,
     LATENCY_BOUNDS,
     MIN_SINR_5G,
     MIN_RSRP_5G,
@@ -46,7 +42,33 @@ from config import (
 from queuesim.phy_layer import compute_contention_pdr, compute_contention_latency
 from utils import get_latest_model
 from learning.model_torch import load_torch_model, fit_torch, evaluate_torch
-from learning.data_preprocessing import preprocess_lstm_input
+
+
+_RAT_PAIRS = (
+    ("dsrc", RATType.DSRC),
+    ("pc5", RATType.PC5),
+    ("5g", RATType.FiveG),
+)
+
+
+def _scale_1d(scaler, value: float) -> float:
+    """Fast scalar equivalent of MinMaxScaler(clip=True).transform([[value]])[0][0]."""
+    scaled = float(value) * float(scaler.scale_[0]) + float(scaler.min_[0])
+    return 0.0 if scaled < 0.0 else (1.0 if scaled > 1.0 else scaled)
+
+
+def _inv_scale_1d(scaler, value: float) -> float:
+    """Fast scalar equivalent of MinMaxScaler.inverse_transform([[value]])[0][0]."""
+    return (float(value) - float(scaler.min_[0])) / float(scaler.scale_[0])
+
+
+def _scale_gps(scaler, latitude: float, longitude: float) -> Tuple[float, float]:
+    """Fast scalar equivalent of 2D GPS MinMaxScaler(clip=True).transform([[lat, lon]])[0]."""
+    lat_s = float(latitude) * float(scaler.scale_[0]) + float(scaler.min_[0])
+    lon_s = float(longitude) * float(scaler.scale_[1]) + float(scaler.min_[1])
+    lat_s = 0.0 if lat_s < 0.0 else (1.0 if lat_s > 1.0 else lat_s)
+    lon_s = 0.0 if lon_s < 0.0 else (1.0 if lon_s > 1.0 else lon_s)
+    return lat_s, lon_s
 
 
 def _value_or_default(value: Optional[float], default: float) -> float:
@@ -149,7 +171,7 @@ class RATSelectionAPI:
         Returns:
             Numpy array of normalized features
         """
-        lat_lon = self.gps_scaler.transform([[state.latitude, state.longitude]])[0]
+        lat_s, lon_s = _scale_gps(self.gps_scaler, state.latitude, state.longitude)
         lat_scaler = self.latency_scalers.get(rat, self.latency_scaler)
 
         if rat == "5g":
@@ -157,20 +179,23 @@ class RATSelectionAPI:
             latency = _value_or_default(state.fiveg_latency_ms, LATENCY_BOUNDS["5g"][1])
             sinr = _value_or_default(state.fiveg_sinr, MIN_SINR_5G)
             rsrp = _value_or_default(state.fiveg_rsrp, MIN_RSRP_5G)
-            pdr = float(np.clip(_value_or_default(state.fiveg_pdr, 0.0), 0.0, 1.0))
-            latency_norm = lat_scaler.transform([[latency]])[0][0]
-            sinr_norm = self.sinr_5g_scaler.transform([[sinr]])[0][0]
-            rsrp_norm = self.rsrp_5g_scaler.transform([[rsrp]])[0][0]
+            pdr = max(0.0, min(1.0, _value_or_default(state.fiveg_pdr, 0.0)))
             return np.array(
-                [lat_lon[0], lat_lon[1], latency_norm, sinr_norm, rsrp_norm, pdr]
+                [
+                    lat_s,
+                    lon_s,
+                    _scale_1d(lat_scaler, latency),
+                    _scale_1d(self.sinr_5g_scaler, sinr),
+                    _scale_1d(self.rsrp_5g_scaler, rsrp),
+                    pdr,
+                ]
             )
 
         elif rat == "pc5":
             # Features: lat, lon, latency, pdr
             latency = _value_or_default(state.pc5_latency_ms, LATENCY_BOUNDS["pc5"][1])
-            pdr = float(np.clip(_value_or_default(state.pc5_pdr, 0.0), 0.0, 1.0))
-            latency_norm = lat_scaler.transform([[latency]])[0][0]
-            return np.array([lat_lon[0], lat_lon[1], latency_norm, pdr])
+            pdr = max(0.0, min(1.0, _value_or_default(state.pc5_pdr, 0.0)))
+            return np.array([lat_s, lon_s, _scale_1d(lat_scaler, latency), pdr])
 
         elif rat == "dsrc":
             # Features: lat, lon, rsrp_1, rsrp_2, latency, pdr
@@ -179,12 +204,16 @@ class RATSelectionAPI:
             latency = _value_or_default(
                 state.dsrc_latency_ms, LATENCY_BOUNDS["dsrc"][1]
             )
-            pdr = float(np.clip(_value_or_default(state.dsrc_pdr, 0.0), 0.0, 1.0))
-            latency_norm = lat_scaler.transform([[latency]])[0][0]
-            rsrp_1_norm = self.rsrp_dsrc_scaler.transform([[rsrp_1]])[0][0]
-            rsrp_2_norm = self.rsrp_dsrc_scaler.transform([[rsrp_2]])[0][0]
+            pdr = max(0.0, min(1.0, _value_or_default(state.dsrc_pdr, 0.0)))
             return np.array(
-                [lat_lon[0], lat_lon[1], rsrp_1_norm, rsrp_2_norm, latency_norm, pdr]
+                [
+                    lat_s,
+                    lon_s,
+                    _scale_1d(self.rsrp_dsrc_scaler, rsrp_1),
+                    _scale_1d(self.rsrp_dsrc_scaler, rsrp_2),
+                    _scale_1d(lat_scaler, latency),
+                    pdr,
+                ]
             )
 
         else:
@@ -237,11 +266,7 @@ class RATSelectionAPI:
         """
         predictions = {}
 
-        for rat_str, rat_enum in [
-            ("dsrc", RATType.DSRC),
-            ("pc5", RATType.PC5),
-            ("5g", RATType.FiveG),
-        ]:
+        for rat_str, rat_enum in _RAT_PAIRS:
             if rat_str not in self.models:
                 continue
 
@@ -249,14 +274,10 @@ class RATSelectionAPI:
             sequence = self._build_sequence(state, rat_str)
 
             pred = model.predict(sequence, verbose=0)
-            pred_latency = pred[0].flatten()[0]
-            pred_pdr = pred[1].flatten()[0]
-
-            # Clamp normalized outputs to [0, 1] and denormalize
-            pred_latency = float(np.clip(pred_latency, 0.0, 1.0))
+            pred_latency = max(0.0, min(1.0, float(pred[0].flatten()[0])))
             lat_scaler = self.latency_scalers.get(rat_str, self.latency_scaler)
-            pred_latency = lat_scaler.inverse_transform([[pred_latency]])[0][0]
-            pred_pdr = float(np.clip(pred_pdr, 0.0, 1.0))
+            pred_latency = _inv_scale_1d(lat_scaler, pred_latency)
+            pred_pdr = max(0.0, min(1.0, float(pred[1].flatten()[0])))
 
             predictions[rat_enum] = (pred_latency, pred_pdr)
 
@@ -398,11 +419,7 @@ class RATSelectionAPI:
         # Build options list: (rat_enum, effective_latency, effective_pdr, actual_pdr)
         # effective_* = contention-corrected if context provided, else raw predictions
         options = []
-        for rat_str, rat_enum in [
-            ("dsrc", RATType.DSRC),
-            ("pc5", RATType.PC5),
-            ("5g", RATType.FiveG),
-        ]:
+        for rat_str, rat_enum in _RAT_PAIRS:
             if rat_enum in all_predictions:
                 pred_lat, pred_pdr = all_predictions[rat_enum]
                 actual_pdr = self._get_actual_pdr(state, rat_enum)
@@ -687,7 +704,7 @@ class RATSelectionAPI:
                     target_outcome.actual_latency_ms,
                     LATENCY_BOUNDS[rat][1],
                 )
-                y_lat[i] = lat_scaler.transform([[lat_val]])[0][0]
+                y_lat[i] = _scale_1d(lat_scaler, lat_val)
                 obs_pdr = self._get_actual_pdr(target_outcome.network_state, rat_enum)
                 if obs_pdr is not None and not (
                     isinstance(obs_pdr, (float, np.floating)) and np.isnan(obs_pdr)
