@@ -63,6 +63,12 @@ def get_tx_interval_ms(rat) -> int:
 
 PDR_WINDOW = 10  # in seconds
 
+# Maximum timestamp delta (ms) allowed within a single contiguous LSTM training sequence.
+# Matches the rolling PDR memory horizon (PDR_WINDOW): preserves genuine in-window fading
+# events (< 10 s) and minor in-session UDP reordering, while splitting across disjoint
+# > 10 s coverage blackouts and concatenated capture jumps.
+SEQUENCE_MAX_GAP_MS = PDR_WINDOW * 1000
+
 # =============================================================================
 # RAT Selection Thresholds
 # =============================================================================

@@ -41,6 +41,7 @@ from config import (
     EARLY_STOPPING_PATIENCE,
     get_tx_interval_ms,
     PDR_WINDOW,
+    SEQUENCE_MAX_GAP_MS,
     TARGET_COLS,
     MODEL_DIR,
     FEATURES_COUNT,
@@ -80,7 +81,7 @@ def load_csv_data(base_path, file_list, pdr_window, tx_interval):
     return pd.concat(dfs, ignore_index=True)
 
 
-def prepare_data(df, df_new, rat, data_npz, output_dir):
+def prepare_data(df, df_new, rat, data_npz, output_dir, max_gap_ms=SEQUENCE_MAX_GAP_MS):
     """
     Load from NPZ archive or preprocess from DataFrames.
 
@@ -105,14 +106,24 @@ def prepare_data(df, df_new, rat, data_npz, output_dir):
         print("Starting data preprocessing...")
         print("Processing training set...")
         (X_train, y_train, scalers) = preprocess_lstm_input(
-            df, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS
+            df,
+            new=True,
+            rat=rat,
+            target_cols=TARGET_COLS,
+            seq_length=TIMESTEPS,
+            max_gap_ms=max_gap_ms,
         )
 
         X_new_data, y_new_data = None, None
         if df_new is not None:
             print("Processing new data set...")
             (X_new_data, y_new_data, scalers) = preprocess_lstm_input(
-                df_new, new=True, rat=rat, target_cols=TARGET_COLS, seq_length=TIMESTEPS
+                df_new,
+                new=True,
+                rat=rat,
+                target_cols=TARGET_COLS,
+                seq_length=TIMESTEPS,
+                max_gap_ms=max_gap_ms,
             )
         print("Preprocessing complete.")
 

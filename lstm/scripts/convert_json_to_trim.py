@@ -27,8 +27,10 @@ Usage:
         --gps /path/to/df_gps.json \
         --output /path/to/output_dir
 """
+
 import sys
 import os
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import argparse
@@ -41,14 +43,18 @@ import pandas as pd
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def _load_df_json(path: str) -> pd.DataFrame:
     """Load a pandas split-orient JSON file."""
     return pd.read_json(path, orient="split")
 
 
 def _ts_to_epoch_ms(ts_series: pd.Series) -> pd.Series:
-    """Convert a datetime Series to epoch milliseconds (float)."""
-    return ts_series.astype(np.int64) / 1e6
+    """Convert a datetime Series of any resolution (s/ms/us/ns) to epoch ms."""
+    dt = pd.to_datetime(ts_series)
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_convert("UTC").dt.tz_localize(None)
+    return (dt - pd.Timestamp("1970-01-01")) / pd.Timedelta(milliseconds=1)
 
 
 def _merge_asof_nearest(
@@ -61,24 +67,44 @@ def _merge_asof_nearest(
 ) -> pd.DataFrame:
     """Merge *columns* from *right* into *left* by nearest timestamp.
 
-    Both timestamp columns must be in epoch-ms (float/int).
+    Both timestamp columns must be in epoch-ms (float/int). Rows with null
+    timestamp keys on *right* are ignored; rows with null timestamp keys on
+    *left* are preserved with NaN in *columns*.
     """
-    left = left.sort_values(left_col).reset_index(drop=True)
-    right = right.sort_values(right_col).reset_index(drop=True)
+    right_valid = (
+        right.dropna(subset=[right_col]).sort_values(right_col).reset_index(drop=True)
+    )
+    if right_valid.empty:
+        out = left.copy().reset_index(drop=True)
+        for col in columns:
+            if col not in out.columns:
+                out[col] = np.nan
+        return out
 
+    left_null_mask = left[left_col].isna()
+    left_valid = left.loc[~left_null_mask].sort_values(left_col).reset_index(drop=True)
     merged = pd.merge_asof(
-        left,
-        right[[right_col] + columns].rename(columns={right_col: left_col}),
+        left_valid,
+        right_valid[[right_col] + columns].rename(columns={right_col: left_col}),
         on=left_col,
         direction="nearest",
         tolerance=tolerance_ms,
     )
+
+    if left_null_mask.any():
+        left_null = left.loc[left_null_mask].copy().reset_index(drop=True)
+        for col in columns:
+            if col not in left_null.columns:
+                left_null[col] = np.nan
+        merged = pd.concat([merged, left_null], ignore_index=True)
+
     return merged
 
 
 # ---------------------------------------------------------------------------
 # Per-RAT converters
 # ---------------------------------------------------------------------------
+
 
 def convert_5g(
     input_dir: str,
@@ -126,7 +152,11 @@ def convert_5g(
         cols_to_merge = [c for c in ["sinr", "rsrp"] if c in gps.columns]
         if cols_to_merge:
             df = _merge_asof_nearest(
-                df, gps, "tx_timestamp_ms", "_ts_ms", cols_to_merge,
+                df,
+                gps,
+                "tx_timestamp_ms",
+                "_ts_ms",
+                cols_to_merge,
             )
 
         # Fill GPS from df_gps if ping had no GPS
@@ -134,12 +164,19 @@ def convert_5g(
             gps_loc = gps[gps["GPS.latitude"] != 0].copy()
             if len(gps_loc):
                 df = _merge_asof_nearest(
-                    df, gps_loc, "tx_timestamp_ms", "_ts_ms",
+                    df,
+                    gps_loc,
+                    "tx_timestamp_ms",
+                    "_ts_ms",
                     ["GPS.latitude", "GPS.longitude"],
                 )
                 df["tx_latitude"] = df["tx_latitude"].fillna(df.get("GPS.latitude"))
                 df["tx_longitude"] = df["tx_longitude"].fillna(df.get("GPS.longitude"))
-                df.drop(columns=["GPS.latitude", "GPS.longitude"], inplace=True, errors="ignore")
+                df.drop(
+                    columns=["GPS.latitude", "GPS.longitude"],
+                    inplace=True,
+                    errors="ignore",
+                )
 
     # Ensure sinr/rsrp columns exist even without df_gps.json
     if "sinr" not in df.columns:
@@ -147,8 +184,17 @@ def convert_5g(
     if "rsrp" not in df.columns:
         df["rsrp"] = np.nan
 
-    out = df[["tx_seq_num", "tx_timestamp_ms", "tx_latitude", "tx_longitude",
-              "latency_ms", "sinr", "rsrp"]].copy()
+    out = df[
+        [
+            "tx_seq_num",
+            "tx_timestamp_ms",
+            "tx_latitude",
+            "tx_longitude",
+            "latency_ms",
+            "sinr",
+            "rsrp",
+        ]
+    ].copy()
     out.dropna(subset=["latency_ms"], inplace=True)
     out.reset_index(drop=True, inplace=True)
     return out
@@ -193,12 +239,16 @@ def convert_pc5(input_dir: str) -> pd.DataFrame | None:
         df["latency_ms"] = df["latency (ms)"]
     elif "Latency" in df.columns:
         df["latency_ms"] = df["Latency"]
+    elif "latency_ms" not in df.columns:
+        print("  Warning: no latency column found in PC5 data")
+        df["latency_ms"] = np.nan
 
     # Filter zero-latency rows (same logic as trim_pc5)
     df = df[df["latency_ms"] > 0].copy()
 
-    out = df[["tx_seq_num", "tx_timestamp_ms", "tx_latitude", "tx_longitude",
-              "latency_ms"]].copy()
+    out = df[
+        ["tx_seq_num", "tx_timestamp_ms", "tx_latitude", "tx_longitude", "latency_ms"]
+    ].copy()
     out.dropna(subset=["latency_ms"], inplace=True)
     out.reset_index(drop=True, inplace=True)
     return out
@@ -240,8 +290,12 @@ def convert_dsrc(input_dir: str) -> pd.DataFrame | None:
         df["tx_longitude"] = np.nan
 
     # Power / RSRP
-    df["rsrp_1"] = df["PowerAnt1"].astype(float) if "PowerAnt1" in df.columns else np.nan
-    df["rsrp_2"] = df["PowerAnt2"].astype(float) if "PowerAnt2" in df.columns else np.nan
+    df["rsrp_1"] = (
+        df["PowerAnt1"].astype(float) if "PowerAnt1" in df.columns else np.nan
+    )
+    df["rsrp_2"] = (
+        df["PowerAnt2"].astype(float) if "PowerAnt2" in df.columns else np.nan
+    )
 
     # Latency: Lat(us) is in microseconds
     if "Lat(us)" in df.columns:
@@ -252,8 +306,17 @@ def convert_dsrc(input_dir: str) -> pd.DataFrame | None:
         print("  Warning: no latency column found in DSRC data")
         df["latency_ms"] = np.nan
 
-    out = df[["tx_seq_num", "tx_timestamp_ms", "tx_latitude", "tx_longitude",
-              "rsrp_1", "rsrp_2", "latency_ms"]].copy()
+    out = df[
+        [
+            "tx_seq_num",
+            "tx_timestamp_ms",
+            "tx_latitude",
+            "tx_longitude",
+            "rsrp_1",
+            "rsrp_2",
+            "latency_ms",
+        ]
+    ].copy()
     out.dropna(subset=["latency_ms"], inplace=True)
     out.reset_index(drop=True, inplace=True)
     return out
@@ -262,6 +325,7 @@ def convert_dsrc(input_dir: str) -> pd.DataFrame | None:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def convert_all(input_dir: str, output_dir: str, gps_path: str | None = None):
     """Convert all available df_*.json files to trim_*.csv."""
@@ -305,12 +369,24 @@ def main():
     parser = argparse.ArgumentParser(
         description="Convert df_*.json (pandas split-orient) to trim_*.csv"
     )
-    parser.add_argument("--input", type=str, required=True,
-                        help="Directory containing df_ping.json, df_pc5.json, etc.")
-    parser.add_argument("--output", type=str, default=None,
-                        help="Output directory for trim_*.csv (default: same as --input)")
-    parser.add_argument("--gps", type=str, default=None,
-                        help="Path to df_gps.json for SINR/RSRP (auto-detected if in --input)")
+    parser.add_argument(
+        "--input",
+        type=str,
+        required=True,
+        help="Directory containing df_ping.json, df_pc5.json, etc.",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Output directory for trim_*.csv (default: same as --input)",
+    )
+    parser.add_argument(
+        "--gps",
+        type=str,
+        default=None,
+        help="Path to df_gps.json for SINR/RSRP (auto-detected if in --input)",
+    )
     args = parser.parse_args()
 
     output_dir = args.output or args.input

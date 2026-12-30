@@ -61,15 +61,19 @@ def compensate_drift(data, seqnum, drift=0.0):
     """
     Apply drift compensation to raw latency measurement.
 
+    Raw 5G latencies follow ``data(seq) ≈ c + drift * seq`` (with ``c < 0`` due
+    to measurement convention). Subtracting ``seqnum * drift`` removes linear
+    clock drift regardless of drift sign, and negating restores positive values.
+
     Args:
         data: Raw latency value (negative due to measurement convention)
         seqnum: Packet sequence number
-        drift: Drift coefficient from calculate_coefficient()
+        drift: Signed drift coefficient (slope) from calculate_coefficient()
 
     Returns:
-        Drift-compensated latency value
+        Drift-compensated positive latency value
     """
-    return -(data + seqnum * abs(drift))
+    return -(data - seqnum * drift)
 
 
 def scale_values(data, xmin=XMIN, xmax=XMAX, a=16.0, b=45.0):
@@ -200,89 +204,102 @@ def trim_sa(file_list, output_file, path, th=None, xmin=None, xmax=None):
     Returns:
         Dictionary mapping timestamps to (latitude, longitude) tuples
     """
-    input_file = os.path.join(path, file_list[0])
-
-    # Auto-detect calibration if not provided
-    if th is None or xmin is None or xmax is None:
-        th, xmin, xmax, coefficient = auto_detect_calibration(input_file)
-    else:
-        # Manual calibration: still need coefficient from auto_detect
-        _, _, _, coefficient = auto_detect_calibration(input_file)
+    if not file_list:
+        raise ValueError(f"No 5G SA log files provided in {path}")
 
     out = 0
     skipped_outliers = 0
     sa_data = {}
-    saved_sinr = 0
-    saved_rsrp = 0
 
-    # Parse header to get column indices (column order varies across datasets)
-    with open(input_file, "r") as infile:
-        header = infile.readline().strip().split(",")
-    col_idx = {name.strip(): i for i, name in enumerate(header)}
-    ci_lat = col_idx["latency_ms"]
-    ci_seq = col_idx["tx_seq_num"]
-    ci_ts = col_idx["tx_timestamp_ms"]
-    ci_lon = col_idx["tx_longitude"]
-    ci_lat_gps = col_idx["tx_latitude"]
-    ci_sinr = col_idx["sinr"]
-    ci_rsrp = col_idx["rsrp"]
-
-    # Single pass: apply drift compensation and write output
-    with open(input_file, "r") as infile, open(output_file, "w") as outfile:
+    with open(output_file, "w") as outfile:
         outfile.write(
             "tx_seq_num,tx_timestamp_ms,tx_latitude,tx_longitude,latency_ms,sinr,rsrp\n"
         )
-        next(infile)  # skip header
 
-        for line in infile:
-            if not line[0].isdigit():
-                continue
+        for filename in file_list:
+            input_file = os.path.join(path, filename)
 
-            parts = line.strip().split(",")
-            try:
-                latency_raw = float(parts[ci_lat].strip())
-            except (ValueError, IndexError):
-                skipped_outliers += 1
-                continue
-            if np.isnan(latency_raw):
-                skipped_outliers += 1
-                continue
+            # Calibrate drift per file; honor explicit xmin/xmax overrides if provided
+            _, auto_xmin, auto_xmax, coefficient = auto_detect_calibration(input_file)
+            file_xmin = auto_xmin if xmin is None else xmin
+            file_xmax = auto_xmax if xmax is None else xmax
 
-            tx_seq_num = int(parts[ci_seq].strip())
-            timestamp = str(float(parts[ci_ts].strip()) * 1000.0)
-            latitude = parts[ci_lat_gps].strip()
-            longitude = parts[ci_lon].strip()
+            # Reset carried signal metrics per file; use NaN until first valid reading
+            saved_sinr = "NaN"
+            saved_rsrp = "NaN"
 
-            compensated = compensate_drift(latency_raw, tx_seq_num, coefficient)
+            # Parse header to get column indices (column order varies across datasets)
+            with open(input_file, "r") as infile:
+                header = infile.readline().strip().split(",")
+                col_idx = {name.strip(): i for i, name in enumerate(header)}
+                ci_lat = col_idx["latency_ms"]
+                ci_seq = col_idx["tx_seq_num"]
+                ci_ts = col_idx["tx_timestamp_ms"]
+                ci_lon = col_idx["tx_longitude"]
+                ci_lat_gps = col_idx["tx_latitude"]
+                ci_sinr = col_idx["sinr"]
+                ci_rsrp = col_idx["rsrp"]
+                max_ci = max(
+                    ci_lat, ci_seq, ci_ts, ci_lon, ci_lat_gps, ci_sinr, ci_rsrp
+                )
 
-            # Skip rows where compensated value is far outside calibration range
-            # (clock jumps, NTP corrections, extreme drift residuals)
-            margin = (xmax - xmin) * 2.0
-            if compensated < xmin - margin or compensated > xmax + margin:
-                skipped_outliers += 1
-                continue
+                for line in infile:
+                    if not line or not line[0].isdigit():
+                        continue
 
-            latency = scale_values(compensated, xmin=xmin, xmax=xmax)
+                    parts = line.strip().split(",")
+                    if len(parts) <= max_ci:
+                        skipped_outliers += 1
+                        continue
+                    try:
+                        latency_raw = float(parts[ci_lat].strip())
+                    except (ValueError, IndexError):
+                        skipped_outliers += 1
+                        continue
+                    if np.isnan(latency_raw):
+                        skipped_outliers += 1
+                        continue
 
-            sinr_raw = parts[ci_sinr].strip()
-            if sinr_raw.startswith("N"):
-                sinr = saved_sinr
-                rsrp = saved_rsrp
-            else:
-                try:
-                    sinr = str(abs(int(sinr_raw)) / 10.0)  # Modem x10 int units → dB
-                except ValueError:
-                    sinr = str(abs(float(sinr_raw)))  # Already dB (float)
-                rsrp = parts[ci_rsrp].strip()
-                saved_sinr = sinr
-                saved_rsrp = rsrp
+                    tx_seq_num = int(parts[ci_seq].strip())
+                    timestamp = str(float(parts[ci_ts].strip()) * 1000.0)
+                    latitude = parts[ci_lat_gps].strip()
+                    longitude = parts[ci_lon].strip()
 
-            sa_data[int(float(timestamp)) // 1000] = (latitude, longitude)
+                    compensated = compensate_drift(latency_raw, tx_seq_num, coefficient)
 
-            outfile.write(
-                f"{tx_seq_num},{timestamp},{latitude},{longitude},{latency},{sinr},{rsrp}\n"
-            )
-            out += 1
+                    # Skip rows where compensated value is far outside calibration range
+                    # (clock jumps, NTP corrections, extreme drift residuals)
+                    margin = (file_xmax - file_xmin) * 2.0
+                    if (
+                        compensated < file_xmin - margin
+                        or compensated > file_xmax + margin
+                    ):
+                        skipped_outliers += 1
+                        continue
+
+                    latency = scale_values(compensated, xmin=file_xmin, xmax=file_xmax)
+
+                    sinr_raw = parts[ci_sinr].strip()
+                    if not sinr_raw or sinr_raw.startswith("N"):
+                        sinr = saved_sinr
+                        rsrp = saved_rsrp
+                    else:
+                        try:
+                            sinr = str(
+                                int(sinr_raw) / 10.0
+                            )  # Modem x10 int units -> signed dB
+                        except ValueError:
+                            sinr = str(float(sinr_raw))  # Already dB (signed float)
+                        rsrp = parts[ci_rsrp].strip()
+                        saved_sinr = sinr
+                        saved_rsrp = rsrp
+
+                    sa_data[int(float(timestamp)) // 1000] = (latitude, longitude)
+
+                    outfile.write(
+                        f"{tx_seq_num},{timestamp},{latitude},{longitude},{latency},{sinr},{rsrp}\n"
+                    )
+                    out += 1
 
     if skipped_outliers:
         print(f"  Skipped {skipped_outliers} outlier rows")
@@ -315,11 +332,14 @@ def trim_pc5(input_file, output_file):
 
             parts = line.strip().split(",")
 
-            if len(parts) < 21:
+            if len(parts) < 22:
                 continue
 
             latency = parts[10].strip()
-            if latency.startswith("0"):
+            try:
+                if not (float(latency) > 0):
+                    continue
+            except ValueError:
                 continue
 
             tx_seq_num = str(int(parts[15].strip()))
@@ -335,6 +355,16 @@ def trim_pc5(input_file, output_file):
             out += 1
 
     return out, pc5_data
+
+
+def _sanitize_dsrc_power(power_str: str) -> str:
+    """Replace physically impossible positive modem sentinels (e.g., 16383 dBm) with noise floor."""
+    try:
+        if float(power_str) > 0:
+            return "-102.0"
+    except ValueError:
+        pass
+    return power_str
 
 
 def trim_dsrc(input_file, output_file, pc5_data, sa_data):
@@ -363,12 +393,9 @@ def trim_dsrc(input_file, output_file, pc5_data, sa_data):
 
             tx_seq_num = str(int(parts[0]))
             timestamp = str(float(parts[9]) * 1000.0)
-            power_ant1 = parts[5]
-            power_ant2 = parts[6]
+            power_ant1 = _sanitize_dsrc_power(parts[5])
+            power_ant2 = _sanitize_dsrc_power(parts[6])
             latency = str(float(parts[10]) / 1000.0)  # Convert μs → ms
-
-            if power_ant1.startswith("1"):
-                power_ant1 = "-102.0"
 
             ts = int(float(timestamp)) // 1000
             if ts not in pc5_data:
