@@ -124,12 +124,23 @@ def row_to_network_state(
         timestamp_ms = 0
         for col in ["timestamp_ms", "timestamp", "time_ms"]:
             if col in row and pd.notna(row[col]):
-                timestamp_ms = int(row[col])
-                break
+                ts_val = safe_float(row[col])
+                if ts_val is not None:
+                    timestamp_ms = int(ts_val)
+                    break
 
-    # GPS coordinates
-    lat = row.get("tx_latitude", row.get("latitude", default_lat))
-    lon = row.get("tx_longitude", row.get("longitude", default_lon))
+    # GPS coordinates (NaN-safe fallback: tx_* -> plain -> default)
+    lat = safe_float(row.get("tx_latitude"))
+    if lat is None:
+        lat = safe_float(row.get("latitude"))
+    if lat is None:
+        lat = default_lat
+
+    lon = safe_float(row.get("tx_longitude"))
+    if lon is None:
+        lon = safe_float(row.get("longitude"))
+    if lon is None:
+        lon = default_lon
 
     return NetworkState(
         timestamp_ms=timestamp_ms,

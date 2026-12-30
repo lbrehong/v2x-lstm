@@ -41,8 +41,6 @@ EPOCHS = 100
 BATCH_SIZE = 32
 VALIDATION_SPLIT = 0.15
 EARLY_STOPPING_PATIENCE = 5
-SAMPLES = 20000  # number of samples for testing
-TRAIN_RATIO = 0.4
 
 # =============================================================================
 # Data Collection Parameters
@@ -92,8 +90,6 @@ DTMC_PACKET_SIZES = [1024, 2048, 3072, 4096]  # Explicit size levels
 DTMC_THRESHOLD_HIGH = 0.99  # PDR above this -> increase packet size
 DTMC_THRESHOLD_LOW = 0.95  # PDR below this -> decrease packet size
 DTMC_WINDOW_SECONDS = 1.0  # Moving window for PDR averaging (seconds)
-DTMC_P_UP = 1.0  # Deterministic transitions (no randomness)
-DTMC_P_DOWN = 1.0  # Deterministic transitions (no randomness)
 PDR_CORRECTION_EXPONENT = 1.0  # Power-law exponent for PDR-packet-size correction 1.0 = pure independent BER model (pessimistic for bursty channels), 0.8 = slightly dampened (more realistic), 0.5 = heavy dampening (correlated errors dominate)
 
 # =============================================================================
@@ -220,9 +216,19 @@ OUTPUT_DIR = "output"
 # =============================================================================
 # Constants
 # =============================================================================
-NAN = "NaN"
 RATS = {"dsrc": "DSRC", "pc5": "C-V2X PC5", "5g": "5G SA"}
 MODELS = ["lstm", "gru", "rnn"]
+
+# =============================================================================
+# Legacy / Reference Constants (kept for backwards compatibility)
+# =============================================================================
+# Not referenced by the active pipeline, retained in case external notebooks
+# or scripts import them.
+SAMPLES = 20000  # Legacy test sample count
+TRAIN_RATIO = 0.4  # Legacy train/test split ratio
+DTMC_P_UP = 1.0  # Deterministic DTMC up-transition probability
+DTMC_P_DOWN = 1.0  # Deterministic DTMC down-transition probability
+NAN = "NaN"  # Legacy string sentinel for unavailable RATs
 
 
 # =============================================================================

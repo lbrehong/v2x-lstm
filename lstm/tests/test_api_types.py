@@ -9,6 +9,7 @@ Tests cover:
 - PacketSizeDecision to_dict/from_dict roundtrip
 - TransmissionOutcome to_dict/from_dict roundtrip with nested NetworkState
 """
+
 import pytest
 import sys
 import os
@@ -16,8 +17,13 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from api_types import (
-    RATType, NetworkState, QueueContext, RATDecision,
-    PacketSizeDecision, TransmissionOutcome, _parse_bool,
+    RATType,
+    NetworkState,
+    QueueContext,
+    RATDecision,
+    PacketSizeDecision,
+    TransmissionOutcome,
+    _parse_bool,
 )
 
 
@@ -551,7 +557,9 @@ class TestTransmissionOutcome:
         assert d["ns_pc5_latency_ms"] == 10.0
         assert d["ns_pc5_pdr"] == 0.99
 
-    def test_outcome_from_dict_extracts_network_state(self, sample_transmission_outcome):
+    def test_outcome_from_dict_extracts_network_state(
+        self, sample_transmission_outcome
+    ):
         """from_dict should extract network state from ns_ prefixed keys."""
         d = sample_transmission_outcome.to_dict()
         restored = TransmissionOutcome.from_dict(d)
@@ -573,7 +581,9 @@ class TestTransmissionOutcome:
         assert restored.delivered == original.delivered
 
         # Network state
-        assert restored.network_state.timestamp_ms == original.network_state.timestamp_ms
+        assert (
+            restored.network_state.timestamp_ms == original.network_state.timestamp_ms
+        )
         assert restored.network_state.latitude == original.network_state.latitude
         assert restored.network_state.longitude == original.network_state.longitude
 
@@ -646,3 +656,76 @@ class TestTransmissionOutcome:
         d["delivered"] = "1"
         restored = TransmissionOutcome.from_dict(d)
         assert restored.delivered is True
+
+
+class TestNanSafeCsvDeserialization:
+    """Tests for NaN-safe from_dict / from_string when reading back via pandas CSV."""
+
+    def test_rat_type_from_string_nan_and_none(self):
+        """pandas parses CSV 'NaN' as float('nan'); RATType.from_string must map it to UNAVAILABLE."""
+        assert RATType.from_string(float("nan")) == RATType.UNAVAILABLE
+        assert RATType.from_string(None) == RATType.UNAVAILABLE
+
+    def test_network_state_csv_roundtrip_with_none_fields(self, tmp_path):
+        """Optional None fields written to CSV become NaN on read; from_dict must restore None."""
+        import pandas as pd
+
+        original = NetworkState(
+            timestamp_ms=1000,
+            latitude=43.56,
+            longitude=1.466,
+            fiveg_latency_ms=22.0,
+            fiveg_pdr=0.99,
+        )
+        csv_path = tmp_path / "state.csv"
+        pd.DataFrame([original.to_dict()]).to_csv(csv_path, index=False)
+
+        row_dict = pd.read_csv(csv_path).iloc[0].to_dict()
+        restored = NetworkState.from_dict(row_dict)
+        assert restored.fiveg_latency_ms == pytest.approx(22.0)
+        assert restored.dsrc_latency_ms is None
+        assert restored.pc5_pdr is None
+        assert restored.fiveg_sinr is None
+
+    def test_queue_context_from_dict_ignores_nan_per_rat_depth(self):
+        """QueueContext.from_dict must skip NaN per-RAT queue depth entries instead of crashing."""
+        d = {
+            "queue_depth": 5,
+            "avg_packet_size_bytes": 1024,
+            "urgency_level": 0.2,
+            "recent_pdr_trend": 0.0,
+            "target_latency_ms": 50.0,
+            "target_pdr": 0.99,
+            "queue_depth_dsrc": float("nan"),
+            "queue_depth_pc5": 3.0,
+            "queue_depth_5g": None,
+        }
+        ctx = QueueContext.from_dict(d)
+        assert ctx.per_rat_queue_depth == {RATType.PC5: 3}
+
+    def test_rat_decision_csv_roundtrip_unavailable_and_nan_fields(self, tmp_path):
+        """RATDecision.from_dict handles UNAVAILABLE ('NaN' -> float nan) and missing per-RAT preds."""
+        import pandas as pd
+
+        original = RATDecision(
+            selected_rat=RATType.UNAVAILABLE,
+            confidence=0.0,
+            predicted_latency_ms=0.0,
+            predicted_pdr=0.0,
+            all_predictions={RATType.FiveG: (25.0, 0.5)},
+            recommended_max_packet_size=None,
+            model_type="lstm",
+        )
+        row = original.to_dict()
+        row["pred_latency_dsrc"] = float("nan")
+        row["pred_pdr_dsrc"] = float("nan")
+        row["recommended_max_packet_size"] = float("nan")
+
+        csv_path = tmp_path / "decision.csv"
+        pd.DataFrame([row]).to_csv(csv_path, index=False)
+
+        restored = RATDecision.from_dict(pd.read_csv(csv_path).iloc[0].to_dict())
+        assert restored.selected_rat == RATType.UNAVAILABLE
+        assert restored.recommended_max_packet_size is None
+        assert list(restored.all_predictions.keys()) == [RATType.FiveG]
+        assert restored.all_predictions[RATType.FiveG] == pytest.approx((25.0, 0.5))

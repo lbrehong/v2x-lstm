@@ -519,63 +519,66 @@ def process_all(input_dir, device="auto", output_dir=None):
             print(f"{rat}: {model_type} predictions done.")
 
 
-def process_file(input_csv, model_type, output_csv, input_dir, device="auto"):
-    """Process a single file with specified model type."""
-    dfl = pd.read_csv(os.path.join(input_dir, input_csv))
-    df_gps = grab_gps(dfl)
-    df = pd.DataFrame()
-    df["tx_latitude"] = df_gps["tx_latitude"]
-    df["tx_longitude"] = df_gps["tx_longitude"]
+def process_file(input_csv, model_type, output_csv=None, input_dir=None, device="auto"):
+    """Process a single CSV file with the specified model type and save RAT selections."""
+    if (
+        input_dir is not None
+        and not os.path.isabs(input_csv)
+        and not os.path.isfile(input_csv)
+    ):
+        csv_path = os.path.join(input_dir, input_csv)
+    else:
+        csv_path = input_csv
 
-    print("___ Starting data preprocessing.")
-    print("______ Training set.")
-    (X_5g, y_5g, scalers) = preprocess_lstm_input(
-        df, new=True, rat="5g", target_cols=TARGET_COLS, seq_length=TIMESTEPS
-    )
-    (X_pc5, y_pc5, scalers) = preprocess_lstm_input(
-        df, new=True, rat="pc5", target_cols=TARGET_COLS, seq_length=TIMESTEPS
-    )
-    (X_dsrc, y_dsrc, scalers) = preprocess_lstm_input(
-        df, new=True, rat="dsrc", target_cols=TARGET_COLS, seq_length=TIMESTEPS
-    )
+    dfl = pd.read_csv(csv_path)
+    target_device = resolve_torch_device(device)
 
-    model_dsrc = load_torch_model(get_latest_model(model_type, "dsrc"), device=device)
-    model_cv2x = load_torch_model(get_latest_model(model_type, "pc5"), device=device)
-    model_5g = load_torch_model(get_latest_model(model_type, "5g"), device=device)
+    for rat in RATS:
+        model_path = get_latest_model(model_type, rat)
+        if model_path is None:
+            print(f"  Warning: no {model_type} model found for {rat}, skipping")
+            dfl[f"pred_latency_ms_{rat}_{model_type}"] = np.nan
+            dfl[f"pred_pdr_{rat}_{model_type}"] = np.nan
+        else:
+            model = load_torch_model(model_path, device=target_device)
+            lat_pred, pdr_pred = get_predictions(model, rat, dfl)
+            dfl[f"pred_latency_ms_{rat}_{model_type}"] = lat_pred
+            dfl[f"pred_pdr_{rat}_{model_type}"] = pdr_pred
 
-    print("GPS Data shape:", df.shape)
-    print("First few GPS entries:\n", df[:5])
+        # Preserve actual pdr_{rat} when present; fall back to predicted PDR otherwise
+        if f"pdr_{rat}" not in dfl.columns:
+            dfl[f"pdr_{rat}"] = dfl[f"pred_pdr_{rat}_{model_type}"]
 
-    df_pred = pd.DataFrame()
-    (
-        df_pred[f"pred_latency_ms_dsrc_{model_type}"],
-        df_pred[f"pred_pdr_dsrc_{model_type}"],
-    ) = get_predictions(model_dsrc, "dsrc", df)
-    (
-        df_pred[f"pred_latency_ms_pc5_{model_type}"],
-        df_pred[f"pred_pdr_pc5_{model_type}"],
-    ) = get_predictions(model_cv2x, "pc5", df)
-    (
-        df_pred[f"pred_latency_ms_5g_{model_type}"],
-        df_pred[f"pred_pdr_5g_{model_type}"],
-    ) = get_predictions(model_5g, "5g", df)
-
-    # Add actual PDR columns (required by select_best_rat fallback)
-    for rat in ("dsrc", "pc5", "5g"):
-        df_pred[f"pdr_{rat}"] = df_pred[f"pred_pdr_{rat}_{model_type}"]
-
-    df[f"Best_RAT_{model_type}"] = df_pred.apply(
+    dfl[f"Best_RAT_{model_type}"] = dfl.apply(
         lambda row: select_best_rat(row, model_type), axis=1
     )
 
-    output_path = os.path.join(input_dir, f"output_{input_csv}")
-    df.to_csv(output_path, index=False)
+    if output_csv:
+        if (
+            input_dir is not None
+            and os.path.isdir(input_dir)
+            and not os.path.isabs(output_csv)
+        ):
+            output_path = os.path.join(input_dir, output_csv)
+        else:
+            output_path = output_csv
+    else:
+        output_path = os.path.join(
+            os.path.dirname(csv_path) or ".", f"output_{os.path.basename(csv_path)}"
+        )
+
+    out_parent = os.path.dirname(output_path)
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+    dfl.to_csv(output_path, index=False)
     print(f"Processed file saved to {output_path}")
+    return dfl
 
 
 def visualize_rat_map(output_csv, map_output="rat_map", output_dir=None):
     """Generate map visualization of RAT selection."""
     out_dir = output_dir or config.OUTPUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
     color_map = {"dsrc": "blue", "pc5": "orange", "5g": "green"}
     models_with_opp = MODELS + ["opp"]
     df = pd.read_csv(output_csv)
@@ -612,61 +615,75 @@ def get_pdr(df, scheme_column):
     return pd.to_numeric(get_metric(df, scheme_column, "pdr"), errors="coerce") * 100
 
 
-def make_histogram_latency(input_csv, output_dir=None):
-    """Generate latency histogram."""
+_SCHEME_LABELS = [
+    ("LSTM", "Best_RAT_lstm"),
+    ("GRU", "Best_RAT_gru"),
+    ("RNN", "Best_RAT_rnn"),
+    ("No pQoS", "Best_RAT_opp"),
+]
+
+
+def make_histogram_latency(input_csv, output_dir=None, show=False):
+    """Generate latency distribution histogram across available selection schemes."""
     out_dir = output_dir or config.OUTPUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
     df = pd.read_csv(input_csv)
 
     bins = [0, 10, 20, 50, float("inf")]
     labels = ["<10ms", "10-20ms", "20-50ms", ">50ms"]
 
-    latency_lstm = get_latencies(df, "Best_RAT_lstm")
-    latency_gru = get_latencies(df, "Best_RAT_gru")
-    latency_rnn = get_latencies(df, "Best_RAT_rnn")
-    latency_opportunistic = get_latencies(df, "Best_RAT_opp")
+    available = [(label, col) for label, col in _SCHEME_LABELS if col in df.columns]
+    if not available:
+        raise ValueError(f"No Best_RAT_* columns found in {input_csv}")
 
     category_data = pd.DataFrame(
         {
-            "LSTM": pd.cut(latency_lstm, bins=bins, labels=labels),
-            "GRU": pd.cut(latency_gru, bins=bins, labels=labels),
-            "RNN": pd.cut(latency_rnn, bins=bins, labels=labels),
-            "No pQoS": pd.cut(latency_opportunistic, bins=bins, labels=labels),
+            label: pd.cut(
+                get_latencies(df, col), bins=bins, labels=labels, include_lowest=True
+            )
+            for label, col in available
         }
     )
 
-    hist_data = category_data.apply(lambda x: x.value_counts(normalize=True) * 100)
+    hist_data = category_data.apply(
+        lambda x: x.value_counts(normalize=True) * 100
+    ).reindex(labels)
 
-    ax = hist_data.plot(kind="bar", figsize=(10, 6), width=0.8)
-    plt.title("Latency Distribution by Scheme")
-    plt.xlabel("Latency Category")
-    plt.ylabel("Percentage of Total Transmissions")
-    plt.xticks(rotation=0)
-    plt.legend(title="Selection Scheme")
-    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    fig, ax = plt.subplots(figsize=(10, 6))
+    hist_data.plot(kind="bar", ax=ax, width=0.8)
+    ax.set_title("Latency Distribution by Scheme")
+    ax.set_xlabel("Latency Category")
+    ax.set_ylabel("Percentage of Total Transmissions")
+    ax.tick_params(axis="x", rotation=0)
+    ax.legend(title="Selection Scheme")
+    ax.grid(axis="y", linestyle="--", alpha=0.7)
 
-    plt.savefig(os.path.join(out_dir, "latency_histogram.png"))
-    plt.show()
+    fig.savefig(os.path.join(out_dir, "latency_histogram.png"))
+    if show:
+        plt.show()
+    plt.close(fig)
+    return hist_data
 
 
-def make_histogram_pdr(input_csv, output_dir=None):
-    """Generate PDR histogram."""
+def make_histogram_pdr(input_csv, output_dir=None, show=False):
+    """Generate PDR distribution histogram with 95% binomial proportion CIs."""
     out_dir = output_dir or config.OUTPUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
     df = pd.read_csv(input_csv)
 
     bins = [0.0, 95.0, 99.0, 99.9, 100.0]
     labels = ["<95%", "99-95%", "99.9-99%", ">99.9%"]
 
-    pdr_lstm = get_pdr(df, "Best_RAT_lstm")
-    pdr_gru = get_pdr(df, "Best_RAT_gru")
-    pdr_rnn = get_pdr(df, "Best_RAT_rnn")
-    pdr_opportunistic = get_pdr(df, "Best_RAT_opp")
+    available = [(label, col) for label, col in _SCHEME_LABELS if col in df.columns]
+    if not available:
+        raise ValueError(f"No Best_RAT_* columns found in {input_csv}")
 
     category_data = pd.DataFrame(
         {
-            "LSTM": pd.cut(pdr_lstm, bins=bins, labels=labels),
-            "GRU": pd.cut(pdr_gru, bins=bins, labels=labels),
-            "RNN": pd.cut(pdr_rnn, bins=bins, labels=labels),
-            "No pQoS": pd.cut(pdr_opportunistic, bins=bins, labels=labels),
+            label: pd.cut(
+                get_pdr(df, col), bins=bins, labels=labels, include_lowest=True
+            )
+            for label, col in available
         }
     )
 
@@ -674,14 +691,19 @@ def make_histogram_pdr(input_csv, output_dir=None):
         lambda x: x.value_counts(normalize=True) * 100
     ).reindex(labels[::-1])
     count_data = category_data.apply(lambda x: x.value_counts()).reindex(labels[::-1])
-    ci_ranges = count_data.map(
-        lambda n: (
-            (st.t.interval(0.95, df=n - 1, loc=n, scale=np.sqrt(n))[1] - n)
-            if n > 1
-            else 0
-        )
+
+    # Binomial proportion 95% Wald CI half-width: z * sqrt(p * (1 - p) / N) * 100
+    z = float(st.norm.ppf(0.975))
+    ci_ranges = pd.DataFrame(
+        index=count_data.index, columns=count_data.columns, dtype=float
     )
-    ci_ranges = (ci_ranges / count_data.sum()) * 100
+    for col in count_data.columns:
+        total = float(count_data[col].sum())
+        if total > 0:
+            p = count_data[col].to_numpy(dtype=float) / total
+            ci_ranges[col] = z * np.sqrt(p * (1.0 - p) / total) * 100.0
+        else:
+            ci_ranges[col] = 0.0
 
     fig, ax = plt.subplots(figsize=(20, 12))
     hist_data.plot(
@@ -693,27 +715,37 @@ def make_histogram_pdr(input_csv, output_dir=None):
         error_kw={"elinewidth": 2, "alpha": 0.6},
     )
 
-    plt.title("PDR Distribution by Model Type", fontsize=28)
-    plt.xlabel("PDR Category", fontsize=24)
-    plt.ylabel("Percentage of Total Transmissions (%)", fontsize=28)
-    plt.xticks(rotation=0, fontsize=22)
-    plt.yticks(np.arange(0, 101, 10), fontsize=22)
-    plt.legend(title="Model Type", fontsize=22, title_fontsize=24)
-    plt.grid(axis="y", linestyle="--", alpha=0.7)
+    ax.set_title("PDR Distribution by Model Type", fontsize=28)
+    ax.set_xlabel("PDR Category", fontsize=24)
+    ax.set_ylabel("Percentage of Total Transmissions (%)", fontsize=28)
+    ax.tick_params(axis="x", rotation=0, labelsize=22)
+    ax.set_yticks(np.arange(0, 101, 10))
+    ax.tick_params(axis="y", labelsize=22)
+    ax.legend(title="Model Type", fontsize=22, title_fontsize=24)
+    ax.grid(axis="y", linestyle="--", alpha=0.7)
 
-    plt.savefig(os.path.join(out_dir, "pdr_histogram.png"))
-    plt.show()
+    fig.savefig(os.path.join(out_dir, "pdr_histogram.png"))
+    if show:
+        plt.show()
+    plt.close(fig)
+    return hist_data, ci_ranges
 
 
 def mean_ci(series, confidence=0.95):
     """Calculate mean and confidence interval."""
     series = series.dropna()
-    mean = np.mean(series)
+    if len(series) == 0:
+        return np.nan, 0.0
+    mean = float(np.mean(series))
     if len(series) > 1:
-        ci = st.t.interval(confidence, len(series) - 1, loc=mean, scale=st.sem(series))
-        ci_range = ci[1] - mean
+        sem = st.sem(series)
+        if sem > 0:
+            ci = st.t.interval(confidence, len(series) - 1, loc=mean, scale=sem)
+            ci_range = float(ci[1] - mean)
+        else:
+            ci_range = 0.0
     else:
-        ci_range = 0
+        ci_range = 0.0
     return mean, ci_range
 
 
@@ -732,10 +764,17 @@ def get_metric(df, scheme_column, metric):
 def make_table(input_csv, output_dir=None):
     """Generate summary statistics table."""
     out_dir = output_dir or config.OUTPUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
     df = pd.read_csv(input_csv)
 
     summary_data = {}
-    schemes = ["Best_RAT_lstm", "Best_RAT_gru", "Best_RAT_rnn", "Best_RAT_opp"]
+    schemes = [
+        col
+        for col in ("Best_RAT_lstm", "Best_RAT_gru", "Best_RAT_rnn", "Best_RAT_opp")
+        if col in df.columns
+    ]
+
+    total_messages = len(df)
 
     for scheme in schemes:
         scheme_name = scheme.replace("Best_RAT_", "").upper()
@@ -761,11 +800,12 @@ def make_table(input_csv, output_dir=None):
         avg_pc5_latency, ci_pc5 = mean_ci(rat_latencies["pc5"])
         avg_5g_latency, ci_5g = mean_ci(rat_latencies["5g"])
 
-        total_messages = len(df)
-
-        pct_dsrc = (df[scheme] == "dsrc").sum() / total_messages * 100
-        pct_pc5 = (df[scheme] == "pc5").sum() / total_messages * 100
-        pct_5g = (df[scheme] == "5g").sum() / total_messages * 100
+        if total_messages > 0:
+            pct_dsrc = (df[scheme] == "dsrc").sum() / total_messages * 100
+            pct_pc5 = (df[scheme] == "pc5").sum() / total_messages * 100
+            pct_5g = (df[scheme] == "5g").sum() / total_messages * 100
+        else:
+            pct_dsrc = pct_pc5 = pct_5g = 0.0
 
         summary_data[scheme_name] = [
             (avg_pdr, ci_pdr),
@@ -800,24 +840,88 @@ def make_table(input_csv, output_dir=None):
 
     print(tabulate(summary_df, headers="keys", tablefmt="pretty"))
     summary_df.to_csv(os.path.join(out_dir, "best_perf_table.csv"), index=False)
+    return summary_df
+
+
+def _load_prediction_errors(super_df, fallback_dir, model_type, rat):
+    """Compute per-row MAE series and scalar RMSE for *(model_type, rat)*.
+
+    Prefers computing directly from *super_df* (e.g. ``bestRAT_super.csv``) so
+    RMSE is exact ``sqrt(mean(err^2))``; falls back to legacy
+    ``final_log_{model_type}_{rat}.csv`` in *fallback_dir* when unavailable.
+    Returns ``None`` if neither source has data for *(model_type, rat)*.
+    """
+    if super_df is not None:
+        pred_lat_col = f"pred_latency_ms_{rat}_{model_type}"
+        act_lat_col = f"latency_ms_{rat}"
+        pred_pdr_col = f"pred_pdr_{rat}_{model_type}"
+        act_pdr_col = f"pdr_{rat}"
+        required = (pred_lat_col, act_lat_col, pred_pdr_col, act_pdr_col)
+        if all(col in super_df.columns for col in required):
+            lat_diff = (
+                pd.to_numeric(super_df[pred_lat_col], errors="coerce")
+                - pd.to_numeric(super_df[act_lat_col], errors="coerce")
+            ).dropna()
+            pdr_diff = (
+                pd.to_numeric(super_df[pred_pdr_col], errors="coerce")
+                - pd.to_numeric(super_df[act_pdr_col], errors="coerce")
+            ).dropna()
+            return {
+                "mae_latency": lat_diff.abs(),
+                "rmse_latency": (
+                    float(np.sqrt(np.mean(lat_diff.to_numpy() ** 2)))
+                    if len(lat_diff) > 0
+                    else np.nan
+                ),
+                "mae_pdr": pdr_diff.abs(),
+                "rmse_pdr": (
+                    float(np.sqrt(np.mean(pdr_diff.to_numpy() ** 2)))
+                    if len(pdr_diff) > 0
+                    else np.nan
+                ),
+            }
+
+    log_path = os.path.join(fallback_dir, f"final_log_{model_type}_{rat}.csv")
+    if os.path.isfile(log_path):
+        df = pd.read_csv(log_path)
+        return {
+            "mae_latency": pd.to_numeric(df["mae_latency"], errors="coerce"),
+            "rmse_latency": float(
+                pd.to_numeric(df["rmse_latency"], errors="coerce").mean()
+            ),
+            "mae_pdr": pd.to_numeric(df["mae_pdr"], errors="coerce"),
+            "rmse_pdr": float(pd.to_numeric(df["rmse_pdr"], errors="coerce").mean()),
+        }
+
+    return None
 
 
 def make_rmse_table(input_csv=None, output_dir=None):
-    """Generate RMSE summary table."""
-    in_dir = input_csv or config.OUTPUT_DIR
+    """Generate MAE/RMSE summary table from bestRAT_super.csv or legacy final_log CSVs."""
     out_dir = output_dir or config.OUTPUT_DIR
-    rmse_summary = {}
+    os.makedirs(out_dir, exist_ok=True)
 
+    super_df = None
+    fallback_dir = config.OUTPUT_DIR
+    if input_csv and os.path.isfile(input_csv):
+        super_df = pd.read_csv(input_csv)
+        fallback_dir = os.path.dirname(input_csv) or config.OUTPUT_DIR
+    elif input_csv:
+        fallback_dir = input_csv
+
+    rmse_summary = {}
     for model_type in MODELS:
         scheme_data = []
         for rat in RATS:
-            df = pd.read_csv(os.path.join(in_dir, f"final_log_{model_type}_{rat}.csv"))
-            # MAE: mean of absolute errors
-            latency_mae, ci_latency_mae = mean_ci(df["mae_latency"])
-            pdr_mae, ci_pdr_mae = mean_ci(df["mae_pdr"])
-            # RMSE: mean of per-batch RMSE values
-            latency_rmse = df["rmse_latency"].mean()
-            pdr_rmse = df["rmse_pdr"].mean()
+            errs = _load_prediction_errors(super_df, fallback_dir, model_type, rat)
+            if errs is None:
+                scheme_data.append(("N/A", "N/A"))
+                continue
+
+            latency_mae, ci_latency_mae = mean_ci(errs["mae_latency"])
+            pdr_mae, ci_pdr_mae = mean_ci(errs["mae_pdr"])
+            latency_rmse = errs["rmse_latency"]
+            pdr_rmse = errs["rmse_pdr"]
 
             scheme_data.append(
                 (
@@ -832,12 +936,22 @@ def make_rmse_table(input_csv=None, output_dir=None):
     rmse_summary_df.columns = ["LSTM", "GRU", "RNN"]
     rmse_summary_df.index.name = "RAT"
     rmse_summary_df.to_csv(os.path.join(out_dir, "best_rmse_table.csv"))
+    return rmse_summary_df
 
 
-def make_rmse_plot(input_csv=None, output_dir=None):
-    """Generate RMSE plots."""
-    in_dir = input_csv or config.OUTPUT_DIR
+def make_rmse_plot(input_csv=None, output_dir=None, show=False):
+    """Generate Latency & PDR MAE moving-average plots from bestRAT_super.csv or legacy logs."""
     out_dir = output_dir or config.OUTPUT_DIR
+    os.makedirs(out_dir, exist_ok=True)
+
+    super_df = None
+    fallback_dir = config.OUTPUT_DIR
+    if input_csv and os.path.isfile(input_csv):
+        super_df = pd.read_csv(input_csv)
+        fallback_dir = os.path.dirname(input_csv) or config.OUTPUT_DIR
+    elif input_csv:
+        fallback_dir = input_csv
+
     window_size = 250
     titles = ["LSTM", "GRU", "SimpleRNN"]
     colors = {"dsrc": "blue", "pc5": "orange", "5g": "green"}
@@ -847,11 +961,18 @@ def make_rmse_plot(input_csv=None, output_dir=None):
     for i, model_type in enumerate(MODELS):
         ax_lat = axes[0, i]
         ax_pdr = axes[1, i]
+        has_data = False
         for rat in RATS:
-            df = pd.read_csv(os.path.join(in_dir, f"final_log_{model_type}_{rat}.csv"))
+            errs = _load_prediction_errors(super_df, fallback_dir, model_type, rat)
+            if errs is None:
+                continue
+            has_data = True
 
             latency_mae_ma = (
-                df["mae_latency"].rolling(window=window_size, min_periods=1).mean()
+                errs["mae_latency"]
+                .reset_index(drop=True)
+                .rolling(window=window_size, min_periods=1)
+                .mean()
             )
             ax_lat.plot(
                 latency_mae_ma,
@@ -860,7 +981,12 @@ def make_rmse_plot(input_csv=None, output_dir=None):
                 color=colors[rat],
             )
 
-            pdr_mae_ma = df["mae_pdr"].rolling(window=window_size, min_periods=1).mean()
+            pdr_mae_ma = (
+                errs["mae_pdr"]
+                .reset_index(drop=True)
+                .rolling(window=window_size, min_periods=1)
+                .mean()
+            )
             ax_pdr.plot(
                 pdr_mae_ma,
                 label=f"PDR MAE {rat.upper()}",
@@ -873,19 +999,23 @@ def make_rmse_plot(input_csv=None, output_dir=None):
         ax_lat.set_ylabel("Latency MAE")
         ax_lat.set_ylim(0, 15)
         ax_lat.grid(True, linestyle="--", alpha=0.5)
-        ax_lat.legend()
+        if has_data:
+            ax_lat.legend()
 
         ax_pdr.set_title(titles[i])
         ax_pdr.set_xlabel("Message Index")
         ax_pdr.set_ylabel("PDR MAE")
         ax_pdr.set_ylim(0, 1)
         ax_pdr.grid(True, linestyle="--", alpha=0.5)
-        ax_pdr.legend()
+        if has_data:
+            ax_pdr.legend()
 
-    plt.tight_layout()
-    plt.suptitle("Latency & PDR MAE Moving Averages per Scheme", fontsize=14, y=1.05)
-    plt.savefig(os.path.join(out_dir, "rmse_pred_plot.png"))
-    plt.show()
+    fig.tight_layout()
+    fig.suptitle("Latency & PDR MAE Moving Averages per Scheme", fontsize=14, y=1.02)
+    fig.savefig(os.path.join(out_dir, "rmse_pred_plot.png"), bbox_inches="tight")
+    if show:
+        plt.show()
+    plt.close(fig)
 
 
 if __name__ == "__main__":
@@ -923,26 +1053,27 @@ if __name__ == "__main__":
             run_selection_directory(INPUT, model_types, device=args.device)
         else:
             # Single CSV file mode
-            process_file(
-                INPUT,
-                MODEL_TYPE,
-                os.path.join(os.path.dirname(INPUT), "selection_results.csv"),
-                INPUT,
-                device=args.device,
+            out_csv = args.output or os.path.join(
+                os.path.dirname(INPUT) or ".", "selection_results.csv"
             )
+            process_file(INPUT, MODEL_TYPE, out_csv, device=args.device)
 
     elif MODE == "view":
-        visualize_rat_map(INPUT, output_dir=os.path.dirname(INPUT) or config.OUTPUT_DIR)
+        out_dir = args.output or os.path.dirname(INPUT) or config.OUTPUT_DIR
+        os.makedirs(out_dir, exist_ok=True)
+        visualize_rat_map(INPUT, output_dir=out_dir)
 
     elif MODE == "data":
-        make_histogram_latency(INPUT)
-        make_histogram_pdr(INPUT)
-        make_rmse_plot()
-        make_rmse_table()
-        make_table(INPUT)
+        out_dir = args.output or config.OUTPUT_DIR
+        os.makedirs(out_dir, exist_ok=True)
+        make_histogram_latency(INPUT, output_dir=out_dir)
+        make_histogram_pdr(INPUT, output_dir=out_dir)
+        make_rmse_plot(INPUT, output_dir=out_dir)
+        make_rmse_table(INPUT, output_dir=out_dir)
+        make_table(INPUT, output_dir=out_dir)
 
     elif MODE == "test":
-        df_gps = grab_gps(INPUT)
+        df_gps = grab_gps(pd.read_csv(INPUT))
         latitude = df_gps["tx_latitude"]
         longitude = df_gps["tx_longitude"]
 
@@ -963,7 +1094,12 @@ if __name__ == "__main__":
                 fill_opacity=0.7,
             ).add_to(m)
 
-        m.save(os.path.join(config.OUTPUT_DIR, "gps_map_pc5_01.html"))
+        out_path = args.output or os.path.join(config.OUTPUT_DIR, "gps_map.html")
+        out_parent = os.path.dirname(out_path)
+        if out_parent:
+            os.makedirs(out_parent, exist_ok=True)
+        m.save(out_path)
+        print(f"GPS map saved to {out_path}")
 
     elif MODE == "api_batch":
         # Queue simulator integration mode

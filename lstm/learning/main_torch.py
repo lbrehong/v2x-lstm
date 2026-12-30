@@ -26,11 +26,6 @@ import json
 import csv
 import pandas as pd
 import numpy as np
-import warnings
-
-warnings.filterwarnings("ignore", category=DeprecationWarning)
-warnings.filterwarnings("ignore", category=FutureWarning)
-warnings.filterwarnings("ignore", category=UserWarning)
 
 import config
 from config import (

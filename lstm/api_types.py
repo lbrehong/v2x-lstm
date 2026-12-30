@@ -9,9 +9,37 @@ cooperative control architecture:
 - Queue Simulator (External): Decides HOW to size packets (tactical layer)
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Tuple
 from enum import Enum
+
+
+def _is_missing(value) -> bool:
+    """Return True if *value* is None or a NaN float (e.g. from pandas CSV reads)."""
+    if value is None:
+        return True
+    try:
+        return isinstance(value, float) and math.isnan(value)
+    except TypeError:
+        return False
+
+
+def _opt_float(value) -> Optional[float]:
+    """Convert *value* to float, returning None for None/NaN/empty strings."""
+    if _is_missing(value) or value == "":
+        return None
+    try:
+        fval = float(value)
+    except (ValueError, TypeError):
+        return None
+    return None if math.isnan(fval) else fval
+
+
+def _opt_int(value) -> Optional[int]:
+    """Convert *value* to int, returning None for None/NaN/empty strings."""
+    fval = _opt_float(value)
+    return None if fval is None else int(fval)
 
 
 def _parse_bool(value) -> bool:
@@ -32,9 +60,11 @@ class RATType(Enum):
     UNAVAILABLE = "NaN"
 
     @classmethod
-    def from_string(cls, value: str) -> "RATType":
-        """Convert string representation to RATType enum."""
-        value_lower = value.lower()
+    def from_string(cls, value) -> "RATType":
+        """Convert string (or pandas NaN/None) representation to RATType enum."""
+        if _is_missing(value):
+            return cls.UNAVAILABLE
+        value_lower = str(value).lower()
         if value_lower == "dsrc":
             return cls.DSRC
         elif value_lower == "pc5":
@@ -111,21 +141,22 @@ class NetworkState:
 
     @classmethod
     def from_dict(cls, d: Dict) -> "NetworkState":
-        """Create NetworkState from dictionary."""
+        """Create NetworkState from dictionary (NaN-safe for CSV roundtrips)."""
+        ts = _opt_int(d.get("timestamp_ms", 0))
         return cls(
-            timestamp_ms=int(d.get("timestamp_ms", 0)),
+            timestamp_ms=0 if ts is None else ts,
             latitude=float(d["latitude"]),
             longitude=float(d["longitude"]),
-            dsrc_latency_ms=d.get("dsrc_latency_ms"),
-            dsrc_pdr=d.get("dsrc_pdr"),
-            dsrc_rsrp_1=d.get("dsrc_rsrp_1"),
-            dsrc_rsrp_2=d.get("dsrc_rsrp_2"),
-            pc5_latency_ms=d.get("pc5_latency_ms"),
-            pc5_pdr=d.get("pc5_pdr"),
-            fiveg_latency_ms=d.get("fiveg_latency_ms"),
-            fiveg_pdr=d.get("fiveg_pdr"),
-            fiveg_sinr=d.get("fiveg_sinr"),
-            fiveg_rsrp=d.get("fiveg_rsrp"),
+            dsrc_latency_ms=_opt_float(d.get("dsrc_latency_ms")),
+            dsrc_pdr=_opt_float(d.get("dsrc_pdr")),
+            dsrc_rsrp_1=_opt_float(d.get("dsrc_rsrp_1")),
+            dsrc_rsrp_2=_opt_float(d.get("dsrc_rsrp_2")),
+            pc5_latency_ms=_opt_float(d.get("pc5_latency_ms")),
+            pc5_pdr=_opt_float(d.get("pc5_pdr")),
+            fiveg_latency_ms=_opt_float(d.get("fiveg_latency_ms")),
+            fiveg_pdr=_opt_float(d.get("fiveg_pdr")),
+            fiveg_sinr=_opt_float(d.get("fiveg_sinr")),
+            fiveg_rsrp=_opt_float(d.get("fiveg_rsrp")),
         )
 
 
@@ -184,12 +215,14 @@ class QueueContext:
 
     @classmethod
     def from_dict(cls, d: Dict) -> "QueueContext":
-        """Create QueueContext from dictionary."""
+        """Create QueueContext from dictionary (NaN-safe for CSV roundtrips)."""
         per_rat = {}
         for rat in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
             key = f"queue_depth_{rat.value}"
             if key in d:
-                per_rat[rat] = int(d[key])
+                depth = _opt_int(d[key])
+                if depth is not None:
+                    per_rat[rat] = depth
 
         return cls(
             queue_depth=int(d["queue_depth"]),
@@ -247,22 +280,30 @@ class RATDecision:
 
     @classmethod
     def from_dict(cls, d: Dict) -> "RATDecision":
-        """Create RATDecision from dictionary."""
+        """Create RATDecision from dictionary (NaN-safe for CSV roundtrips)."""
         all_predictions = {}
         for rat in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
             lat_key = f"pred_latency_{rat.value}"
             pdr_key = f"pred_pdr_{rat.value}"
             if lat_key in d and pdr_key in d:
-                all_predictions[rat] = (float(d[lat_key]), float(d[pdr_key]))
+                lat_val = _opt_float(d[lat_key])
+                pdr_val = _opt_float(d[pdr_key])
+                if lat_val is not None and pdr_val is not None:
+                    all_predictions[rat] = (lat_val, pdr_val)
+
+        conf = _opt_float(d.get("confidence", 1.0))
+        model_type = d.get("model_type", "lstm")
+        if _is_missing(model_type) or model_type == "":
+            model_type = "lstm"
 
         return cls(
             selected_rat=RATType.from_string(d["selected_rat"]),
-            confidence=float(d.get("confidence", 1.0)),
+            confidence=1.0 if conf is None else conf,
             predicted_latency_ms=float(d["pred_latency"]),
             predicted_pdr=float(d["pred_pdr"]),
             all_predictions=all_predictions,
-            recommended_max_packet_size=d.get("recommended_max_packet_size"),
-            model_type=d.get("model_type", "lstm"),
+            recommended_max_packet_size=_opt_int(d.get("recommended_max_packet_size")),
+            model_type=str(model_type),
         )
 
 

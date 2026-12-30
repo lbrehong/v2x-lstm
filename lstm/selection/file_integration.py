@@ -251,18 +251,24 @@ class FileExchangeCoordinator:
             self._write_network_state(state)
 
             # Step 2: Signal queue simulator to write context
+            queue_mtime = self._get_mtime_ns(self.queue_context_path)
             self._write_sync(i, "queue_write")
             if queue_write_callback:
                 queue_write_callback(i, state)
 
             # Wait for queue_context.csv (with timeout)
-            self._wait_for_file_update(self.queue_context_path)
+            self._wait_for_file_update(
+                self.queue_context_path, since_mtime_ns=queue_mtime
+            )
 
             # Step 3: Signal RAT selector to make decision
+            decision_mtime = self._get_mtime_ns(self.rat_decision_path)
             self._write_sync(i, "rat_decide")
 
             # Wait for rat_decision.csv
-            if not self._wait_for_file_update(self.rat_decision_path):
+            if not self._wait_for_file_update(
+                self.rat_decision_path, since_mtime_ns=decision_mtime
+            ):
                 print(f"Timeout waiting for RAT decision at step {i}")
                 continue
 
@@ -366,28 +372,36 @@ class FileExchangeCoordinator:
             pass
         return None
 
-    def _wait_for_file_update(self, filepath: str) -> bool:
+    @staticmethod
+    def _get_mtime_ns(filepath: str) -> int:
+        """Return file modification timestamp in nanoseconds, or 0 if missing."""
+        try:
+            return os.stat(filepath).st_mtime_ns
+        except FileNotFoundError:
+            return 0
+
+    def _wait_for_file_update(
+        self, filepath: str, since_mtime_ns: Optional[int] = None
+    ) -> bool:
         """
-        Wait for a file to be updated.
+        Wait for a file to be updated relative to *since_mtime_ns*.
+
+        Pass *since_mtime_ns* captured before signaling the writer to avoid
+        missing updates that complete before polling starts.
 
         Returns True if file was updated within timeout, False otherwise.
         """
         start_time = time.time()
-        try:
-            initial_mtime = os.path.getmtime(filepath)
-        except FileNotFoundError:
-            initial_mtime = 0
+        initial_mtime = (
+            self._get_mtime_ns(filepath) if since_mtime_ns is None else since_mtime_ns
+        )
 
-        while time.time() - start_time < self.timeout:
-            try:
-                current_mtime = os.path.getmtime(filepath)
-                if current_mtime > initial_mtime:
-                    return True
-            except FileNotFoundError:
-                pass
+        while True:
+            if self._get_mtime_ns(filepath) > initial_mtime:
+                return True
+            if time.time() - start_time >= self.timeout:
+                return False
             time.sleep(self.poll_interval)
-
-        return False
 
 
 # =============================================================================
@@ -429,84 +443,84 @@ class AppendOnlyLogger:
         # Initialize log files with headers
         self._init_logs()
 
+    _LOG_COLUMNS = (
+        "step",
+        "timestamp_ms",
+        "latitude",
+        "longitude",
+        "selected_rat",
+        "pred_latency",
+        "pred_pdr",
+        "confidence",
+        "pred_latency_dsrc",
+        "pred_pdr_dsrc",
+        "pred_latency_pc5",
+        "pred_pdr_pc5",
+        "pred_latency_5g",
+        "pred_pdr_5g",
+    )
+
     def _init_logs(self):
         """Initialize log files with headers."""
         if not os.path.exists(self.rat_log_path):
             with open(self.rat_log_path, "w") as f:
-                f.write(
-                    "step,timestamp_ms,latitude,longitude,selected_rat,"
-                    "pred_latency,pred_pdr,confidence,"
-                    "pred_latency_dsrc,pred_pdr_dsrc,"
-                    "pred_latency_pc5,pred_pdr_pc5,"
-                    "pred_latency_5g,pred_pdr_5g\n"
-                )
+                f.write(",".join(self._LOG_COLUMNS) + "\n")
+
+    def _format_log_row(self, entry: Dict) -> str:
+        """Format a single log entry as a CSV line."""
+        return ",".join(str(entry.get(col, "")) for col in self._LOG_COLUMNS) + "\n"
 
     def process_input_data(self, input_csv: str):
         """
         Process input data and append RAT decisions to log.
+
+        Keeps the log file handle open across the batch and flushes each row
+        for real-time visibility without per-row open/close overhead.
 
         Args:
             input_csv: Path to input CSV with matched data
         """
         df = pd.read_csv(input_csv)
 
-        for step, row in df.iterrows():
-            state = _row_to_network_state(row)
-            decision = self.api.select_rat(state)
+        with open(self.rat_log_path, "a") as f:
+            for step, row in df.iterrows():
+                state = _row_to_network_state(row)
+                decision = self.api.select_rat(state)
 
-            # Build log entry
-            entry = {
-                "step": step,
-                "timestamp_ms": state.timestamp_ms,
-                "latitude": state.latitude,
-                "longitude": state.longitude,
-                "selected_rat": decision.selected_rat.value,
-                "pred_latency": decision.predicted_latency_ms,
-                "pred_pdr": decision.predicted_pdr,
-                "confidence": decision.confidence,
-            }
+                # Build log entry
+                entry = {
+                    "step": step,
+                    "timestamp_ms": state.timestamp_ms,
+                    "latitude": state.latitude,
+                    "longitude": state.longitude,
+                    "selected_rat": decision.selected_rat.value,
+                    "pred_latency": decision.predicted_latency_ms,
+                    "pred_pdr": decision.predicted_pdr,
+                    "confidence": decision.confidence,
+                }
 
-            # Add per-RAT predictions
-            for rat in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
-                if rat in decision.all_predictions:
-                    lat, pdr = decision.all_predictions[rat]
-                    entry[f"pred_latency_{rat.value}"] = lat
-                    entry[f"pred_pdr_{rat.value}"] = pdr
-                else:
-                    entry[f"pred_latency_{rat.value}"] = ""
-                    entry[f"pred_pdr_{rat.value}"] = ""
+                # Add per-RAT predictions
+                for rat in [RATType.DSRC, RATType.PC5, RATType.FiveG]:
+                    if rat in decision.all_predictions:
+                        lat, pdr = decision.all_predictions[rat]
+                        entry[f"pred_latency_{rat.value}"] = lat
+                        entry[f"pred_pdr_{rat.value}"] = pdr
+                    else:
+                        entry[f"pred_latency_{rat.value}"] = ""
+                        entry[f"pred_pdr_{rat.value}"] = ""
 
-            # Append to log
-            self._append_to_log(entry)
+                f.write(self._format_log_row(entry))
+                f.flush()
 
-            if (step + 1) % 500 == 0:
-                print(f"Processed {step + 1}/{len(df)} rows")
+                if (step + 1) % 500 == 0:
+                    print(f"Processed {step + 1}/{len(df)} rows")
 
         print(f"RAT decisions appended to {self.rat_log_path}")
 
     def _append_to_log(self, entry: Dict):
-        """Append entry to RAT selector log."""
+        """Append a single entry to RAT selector log."""
         with open(self.rat_log_path, "a") as f:
-            values = [
-                str(entry.get(col, ""))
-                for col in [
-                    "step",
-                    "timestamp_ms",
-                    "latitude",
-                    "longitude",
-                    "selected_rat",
-                    "pred_latency",
-                    "pred_pdr",
-                    "confidence",
-                    "pred_latency_dsrc",
-                    "pred_pdr_dsrc",
-                    "pred_latency_pc5",
-                    "pred_pdr_pc5",
-                    "pred_latency_5g",
-                    "pred_pdr_5g",
-                ]
-            ]
-            f.write(",".join(values) + "\n")
+            f.write(self._format_log_row(entry))
 
     def get_last_processed_step(self) -> int:
         """Get the last step number in the RAT selector log."""
