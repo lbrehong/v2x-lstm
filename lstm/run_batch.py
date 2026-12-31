@@ -19,9 +19,10 @@ Usage:
     # Infer only (skip training, load existing models)
     python -m run_batch --infer_data /path/to/full_new
 
-    # Single model, custom vehicle counts
+    # Single model, custom vehicle counts and TX intervals into a batch folder
     python -m run_batch --train_data /path/to/full --infer_data /path/to/full_new \
-        --models lstm --vehicles 1 5 20
+        --batch_dir output/lstm_multi_vehicle_4 \
+        --models lstm --vehicles 10 --tx-intervals 10 20 50 100
 """
 
 import argparse
@@ -91,9 +92,35 @@ def parse_args(argv=None) -> argparse.Namespace:
         default=DEFAULT_VEHICLES,
         help=f"Vehicle counts to sweep (default: {DEFAULT_VEHICLES})",
     )
+    sweep.add_argument(
+        "--tx_intervals",
+        "--tx-intervals",
+        "--tx_interval",
+        "--tx-interval",
+        dest="tx_intervals",
+        nargs="+",
+        type=int,
+        default=None,
+        help="One or more TX intervals in ms to sweep in feedback loops "
+        "(e.g. --tx-intervals 10 20 50 100; default: per-RAT config)",
+    )
     sweep.add_argument("--seed", type=int, default=42, help="Random seed (default: 42)")
 
     opts = p.add_argument_group("Pipeline options")
+    opts.add_argument(
+        "--batch_dir",
+        "--output_dir",
+        dest="batch_dir",
+        default="",
+        help="Directory to group all run_* folders from this batch "
+        "(default: config.OUTPUT_DIR)",
+    )
+    opts.add_argument(
+        "--load",
+        default="none",
+        help="Model loading for Phase 1 training: 'none' = train fresh (default), "
+        "'existing' = latest checkpoint, or path to a .pt file",
+    )
     opts.add_argument(
         "--epochs", type=int, default=0, help="Training epochs (0 = use config default)"
     )
@@ -131,14 +158,6 @@ def parse_args(argv=None) -> argparse.Namespace:
         help=f"PDR correction exponent (default: {PDR_CORRECTION_EXPONENT})",
     )
     opts.add_argument(
-        "--tx_interval",
-        "--tx-interval",
-        dest="tx_interval",
-        type=int,
-        default=None,
-        help="Override TX interval in ms for all RATs (default: per-RAT from config)",
-    )
-    opts.add_argument(
         "--no-dtmc",
         action="store_true",
         help="Disable DTMC adaptive packet sizing (use fixed base_packet_size)",
@@ -157,6 +176,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 
     if not args.train_data and not args.infer_data:
         p.error("provide at least one of --train_data or --infer_data")
+    if args.tx_intervals is not None and any(t <= 0 for t in args.tx_intervals):
+        p.error("--tx-intervals values must be > 0")
 
     # Default: infer_data falls back to train_data
     if not args.infer_data:
@@ -303,10 +324,22 @@ def _run_infer_selection(
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    for attr in ("raw_data", "train_data", "infer_data", "npz", "merged_csv"):
+    for attr in (
+        "raw_data",
+        "train_data",
+        "infer_data",
+        "npz",
+        "merged_csv",
+        "batch_dir",
+    ):
         val = getattr(args, attr, "")
         if val:
             setattr(args, attr, str(Path(val).resolve()))
+    if args.load not in ("", "none", "existing") and Path(args.load).exists():
+        args.load = str(Path(args.load).resolve())
+
+    if args.batch_dir:
+        os.makedirs(args.batch_dir, exist_ok=True)
 
     batch_start = time.time()
     batch_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -325,7 +358,10 @@ def main(argv=None) -> None:
     # Inference data args (Phase 2)
     infer_data_args = ["--data", args.infer_data]
 
-    # Common feedback args
+    output_root_args = ["--output_root", args.batch_dir] if args.batch_dir else []
+    load_args = ["--load", args.load] if args.load else []
+
+    # Common feedback args (per-run --tx-interval is appended inside the sweep loop)
     fb_args = [
         "--seed",
         str(args.seed),
@@ -338,8 +374,6 @@ def main(argv=None) -> None:
         "--correction_exp",
         str(args.correction_exp),
     ]
-    if args.tx_interval is not None:
-        fb_args += ["--tx-interval", str(args.tx_interval)]
     if args.no_dtmc:
         fb_args.append("--no-dtmc")
     if args.no_pqos:
@@ -352,6 +386,7 @@ def main(argv=None) -> None:
         skip_args.append("--skip_matching")
 
     epoch_args = ["--epochs", str(args.epochs)] if args.epochs else []
+    tx_list = args.tx_intervals if args.tx_intervals is not None else [None]
 
     # Build the full run matrix
     n_train = 0 if skip_training else len(args.models)
@@ -362,7 +397,7 @@ def main(argv=None) -> None:
         and not (Path(args.infer_data) / "super_merged.csv").is_file()
     )
     n_select = 1 if needs_infer_selection else 0
-    n_feedback = len(args.models) * len(args.vehicles)
+    n_feedback = len(args.models) * len(args.vehicles) * len(tx_list)
     total_runs = n_train + n_select + n_feedback
     results: list[tuple[str, bool, float]] = []
 
@@ -373,17 +408,21 @@ def main(argv=None) -> None:
 
     print("=" * 68)
     print(f"  Batch run started at {batch_stamp}")
-    print(f"  Models:     {args.models}")
-    print(f"  RATs:       {args.rats}")
-    print(f"  Vehicles:   {args.vehicles}")
-    print(f"  Seed:       {args.seed}")
-    print(f"  Device:     {resolved_train_device} (requested: {args.device})")
-    print(f"  FB Device:  {resolved_fb_device} (requested: {args.feedback_device})")
+    print(f"  Models:       {args.models}")
+    print(f"  RATs:         {args.rats}")
+    print(f"  Vehicles:     {args.vehicles}")
+    if args.tx_intervals is not None:
+        print(f"  TX intervals: {args.tx_intervals} ms")
+    else:
+        print("  TX intervals: per-RAT config default")
+    print(f"  Seed:         {args.seed}")
+    print(f"  Device:       {resolved_train_device} (requested: {args.device})")
+    print(f"  FB Device:    {resolved_fb_device} (requested: {args.feedback_device})")
     if args.train_data:
-        print(f"  Train data: {args.train_data}")
-    print(f"  Infer data: {args.infer_data}")
-    if args.tx_interval:
-        print(f"  TX interval: {args.tx_interval}ms (all RATs)")
+        print(f"  Train data:   {args.train_data} (load={args.load or 'auto'})")
+    print(f"  Infer data:   {args.infer_data}")
+    if args.batch_dir:
+        print(f"  Batch dir:    {args.batch_dir}")
     print(f"  Total pipeline invocations: {total_runs}")
     if n_train:
         print(f"    - {n_train} training runs")
@@ -401,10 +440,12 @@ def main(argv=None) -> None:
             t0 = time.time()
             argv = [
                 *train_data_args,
+                *output_root_args,
                 "--model",
                 model,
                 "--rats",
                 *args.rats,
+                *load_args,
                 "--seed",
                 str(args.seed),
                 "--device",
@@ -442,7 +483,7 @@ def main(argv=None) -> None:
         results.append((label, ok, time.time() - t0))
         step += 1
 
-    # ── Phase 2: Feedback loops for each model × vehicle count ────────────
+    # ── Phase 2: Feedback loops for each model × vehicle count × TX interval ──
     # Each run loads the latest non-retrained model (get_latest_model
     # excludes retrained_* files by default), so retrained models saved
     # during one feedback run cannot leak into subsequent runs.
@@ -460,28 +501,34 @@ def main(argv=None) -> None:
                 merged_csv_args = ["--merged_csv", str(candidate)]
                 break
 
+    var_suffix = " [opp]" if args.no_pqos else (" [nodtmc]" if args.no_dtmc else "")
     for model in args.models:
         for nv in args.vehicles:
-            label = f"FEEDBACK {model.upper()} {nv}v"
-            t0 = time.time()
-            argv = [
-                *infer_data_args,
-                *merged_csv_args,
-                "--model",
-                model,
-                "--load",
-                "existing",
-                "--skip_trimming",
-                "--skip_matching",
-                "--skip_training",
-                "--skip_selection",
-                "--num_vehicles",
-                str(nv),
-                *fb_args,
-            ]
-            ok = run_pipeline(argv, label, step, total_runs, batch_start)
-            results.append((label, ok, time.time() - t0))
-            step += 1
+            for tx_ms in tx_list:
+                tx_suffix = f" {tx_ms}ms" if tx_ms is not None else ""
+                label = f"FEEDBACK {model.upper()} {nv}v{tx_suffix}{var_suffix}"
+                tx_args = ["--tx-interval", str(tx_ms)] if tx_ms is not None else []
+                t0 = time.time()
+                argv = [
+                    *infer_data_args,
+                    *merged_csv_args,
+                    *output_root_args,
+                    "--model",
+                    model,
+                    "--load",
+                    "existing",
+                    "--skip_trimming",
+                    "--skip_matching",
+                    "--skip_training",
+                    "--skip_selection",
+                    "--num_vehicles",
+                    str(nv),
+                    *tx_args,
+                    *fb_args,
+                ]
+                ok = run_pipeline(argv, label, step, total_runs, batch_start)
+                results.append((label, ok, time.time() - t0))
+                step += 1
 
     # ── Summary ───────────────────────────────────────────────────────────
     total_elapsed = time.time() - batch_start

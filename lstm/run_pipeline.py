@@ -177,7 +177,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     fb.add_argument(
         "--output_dir",
         default="",
-        help="Explicit output directory (default: timestamped output/run_...)",
+        help="Explicit output directory (skips auto-naming run_...)",
+    )
+    fb.add_argument(
+        "--output_root",
+        default="",
+        help="Base directory for auto-named run_* folders (default: config.OUTPUT_DIR)",
     )
 
     skip = p.add_argument_group("Skip stages")
@@ -191,6 +196,8 @@ def parse_args(argv=None) -> argparse.Namespace:
 
     if not any([args.raw_data, args.data, args.npz, args.merged_csv]):
         p.error("provide at least one of --raw_data, --data, --npz, or --merged_csv")
+    if args.tx_interval is not None and args.tx_interval <= 0:
+        p.error("--tx-interval must be > 0")
 
     return args
 
@@ -462,7 +469,15 @@ def stage_feedback(args, merged_csv: str, output_dir: Optional[str] = None) -> N
 
 def _resolve_cli_paths(args: argparse.Namespace) -> None:
     """Resolve relative CLI paths to absolute paths before changing CWD."""
-    for attr in ("raw_data", "data", "new_data", "npz", "merged_csv", "output_dir"):
+    for attr in (
+        "raw_data",
+        "data",
+        "new_data",
+        "npz",
+        "merged_csv",
+        "output_dir",
+        "output_root",
+    ):
         val = getattr(args, attr, "")
         if val:
             setattr(args, attr, str(Path(val).resolve()))
@@ -475,16 +490,30 @@ def _create_run_dir(
     base_output_dir: Optional[str] = None,
     stamp: Optional[str] = None,
 ) -> str:
-    """Create a unique output directory for this pipeline run."""
+    """Create a unique output directory for this pipeline run.
+
+    Directory names match ``results.ipynb`` Cell 19:
+    - Training (``--skip_feedback``): ``run_YYYYMMDD_HHMMSS_{model}``
+    - Feedback: ``run_YYYYMMDD_HHMMSS_{model}_{N}v_{TX}ms[_nodtmc|_opp]``
+    """
     if getattr(args, "output_dir", ""):
         os.makedirs(args.output_dir, exist_ok=True)
         return args.output_dir
 
-    base = base_output_dir or config.OUTPUT_DIR
+    base = base_output_dir or getattr(args, "output_root", "") or config.OUTPUT_DIR
     run_stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
     run_name = f"run_{run_stamp}_{args.model}"
     if not args.skip_feedback:
-        run_name += f"_{args.num_vehicles}v"
+        tx_ms = (
+            args.tx_interval
+            if args.tx_interval is not None
+            else min(config.TX_INTERVAL_MS.values())
+        )
+        run_name += f"_{args.num_vehicles}v_{tx_ms}ms"
+        if getattr(args, "no_pqos", False):
+            run_name += "_opp"
+        elif getattr(args, "no_dtmc", False):
+            run_name += "_nodtmc"
 
     candidate = os.path.join(base, run_name)
     suffix = 0
